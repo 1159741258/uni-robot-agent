@@ -2,9 +2,14 @@
 import argparse
 import json
 from pathlib import Path
+import sys
 
 
 def main(argv=None):
+    argv = sys.argv[1:] if argv is None else argv
+    if argv and argv[0] == "operator":
+        from .operator_cli import main as operator_main
+        return operator_main(argv[1:])
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
     commands.add_parser("camera-inventory", help="Read SDK and USB identities without starting camera streams")
@@ -54,4 +59,4 @@ def main(argv=None):
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())

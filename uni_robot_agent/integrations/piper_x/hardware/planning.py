@@ -421,6 +421,18 @@ class RobotGeometry:
             raise DeviceError(ErrorCode.LIMIT_VIOLATION, "Joint entry exceeds command step limits", stage="preflight")
         return goal
 
+    def plan_joints(self, measured: dict, targets: dict, *, checkpoint) -> list[dict]:
+        """Preflight a coordinated joint-space path with measured peer holds."""
+        current = {name: np.asarray(q, dtype=float) for name, q in measured.items()}
+        goals = {name: np.asarray(targets[name].get("target_joints_rad", q), dtype=float) for name, q in current.items()}
+        checkpoint()
+        self.check(current)
+        self.check(goals)
+        count = max(1, *(math.ceil(float(np.max(np.abs(goals[n]-q))) / IK_REFINE_JOINT_RAD)
+                         for n, q in current.items()))
+        return [{name: q + (goals[name]-q)*fraction for name, q in current.items()}
+                for fraction in np.linspace(0., 1., count+1)]
+
     def plan(self, measured, targets, *, segment_m, max_segments,
              checkpoint: Callable[[], None] | None = None):
         """Check the complete joint path, including non-participating measured holds."""

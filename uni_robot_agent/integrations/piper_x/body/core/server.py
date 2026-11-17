@@ -429,7 +429,8 @@ class BodyServer:
     def _t_acquire_control(self, args: dict[str, Any], principal: Principal, trace_id: str) -> dict[str, Any]:
         _require(args, "request_key")
         device_ids = self._device_ids(args, principal)
-        lease = self.leases.acquire(principal.name, device_ids, str(args["request_key"]))
+        with self._lock:
+            lease = self.leases.acquire(principal.name, device_ids, str(args["request_key"]))
         self.events.emit("lease_acquired", device_ids=device_ids, control_id=lease.control_id, principal=principal.name)
         return lease.to_dict(self._clock())
 
@@ -714,6 +715,23 @@ class BodyServer:
         _require(args, "operation_ids", "note")
         device_ids = self._device_ids(args, principal)
         with self._lock:
+            if "expected_backend_epoch" in args:
+                if args["expected_backend_epoch"] != self.backend_epoch:
+                    raise DeviceError(ErrorCode.PRECONDITION_FAILED, "Body epoch changed during acknowledgement")
+                current = {d: sorted(self._quarantine.get(d, ())) for d in device_ids}
+                if args.get("expected_quarantine") != current:
+                    raise DeviceError(ErrorCode.PRECONDITION_FAILED, "Quarantine changed during acknowledgement")
+                if any(self.leases.holder(d) or self.ops.active(d) or self.executor.busy(d)
+                       or self.streams.for_device(d) for d in device_ids):
+                    raise DeviceError(ErrorCode.RESOURCE_BUSY, "Acknowledgement requires quiet unowned devices")
+                readings = self._t_read_state({"device_ids": device_ids,
+                    "freshness": {"max_age_s": args.get("max_feedback_age_s", .1), "on_stale": "error"}}, principal, trace_id)["devices"]
+                if any(r.get("fault") or r.get("moving") is not False or r.get("freshness") != "fresh"
+                       for r in readings.values()):
+                    raise DeviceError(ErrorCode.PRECONDITION_FAILED, "Stationary fault-free feedback is required")
+                if any(self.driver.check(d).get("checks", {}).get("controller", {}).get("state") != "pass"
+                       for d in device_ids):
+                    raise DeviceError(ErrorCode.PRECONDITION_FAILED, "Native controller checks failed")
             records = [
                 {"device_id": device_id, "operation_id": op_id,
                  "principal": principal.name, "note": str(args["note"]), "at": utc_now()}

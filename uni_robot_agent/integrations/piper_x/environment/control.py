@@ -12,6 +12,7 @@ from pathlib import Path
 import numpy as np
 
 from uni_robot_agent.services.http import HttpTransport
+from ..body.core.contract import DeviceError, fingerprint
 
 
 #: Renewal failures where the Body did not answer; anything else ends the control.
@@ -22,6 +23,19 @@ class BodyError(RuntimeError):
     def __init__(self, code, *, outcome="unknown", details=None):
         super().__init__(f"Body {code} (execution outcome: {outcome})")
         self.code, self.outcome, self.details = code, outcome, details or {}
+
+
+def verify_invoke_receipt(operation: dict, *, request_key: str, device_ids: list[str],
+                          procedure: str, params: dict) -> None:
+    """Match a receipt to the original command using the Body's intent fingerprint."""
+    kind = f"invoke:{procedure}"
+    intent = {"device_ids": device_ids, "procedure": procedure, "params": params}
+    command = operation.get("command")
+    if (not operation.get("operation_id") or operation.get("request_key") != request_key
+            or operation.get("kind") != kind or not isinstance(command, dict)
+            or fingerprint(kind, command) != fingerprint(kind, intent)):
+        raise BodyError("operation_receipt_mismatch", outcome="unknown",
+                        details={"request_key": request_key, "operation_id": operation.get("operation_id")})
 
 
 def decode(value):
@@ -203,8 +217,8 @@ class Control:
             self._journal.flush()
             os.fsync(self._journal.fileno())
 
-    def acquire(self):
-        key = uuid.uuid4().hex
+    def acquire(self, *, request_key=None):
+        key = request_key or uuid.uuid4().hex
         self.record("acquire_requested", request_key=key, device_ids=self.ids)
         try:
             lease = self.client.call("acquire_control", {"device_ids": self.ids, "request_key": key})
@@ -312,21 +326,27 @@ class Control:
     def invoke(self, device_id, procedure, params):
         return self.invoke_group([device_id], procedure, params)
 
-    def invoke_group(self, device_ids, procedure, params):
+    def invoke_group(self, device_ids, procedure, params, *, request_key=None):
         self.require()
-        key = uuid.uuid4().hex
+        key = request_key or uuid.uuid4().hex
         self.record("invoke_requested", request_key=key, device_ids=device_ids,
                     procedure=procedure, params=params)
         self.require()
         try:
             op = self.client.call("invoke", {"device_ids": device_ids, "procedure": procedure,
                 "params": params, "control_id": self.control_id, "request_key": key})
-        except Exception:
+        except Exception as error:
+            unanswered = isinstance(error, OSError) or (
+                isinstance(error, (BodyError, DeviceError))
+                and error.code in {"transport_error", "rpc_error"})
+            if not unanswered:
+                raise
             # Reconcile the original receipt; never resend a physical command.
             lookup = self.client.call("lookup_request", {"request_key": key})
             op = lookup.get("result", {})
             if not lookup.get("found") or not op.get("operation_id"):
                 raise BodyError("operation_receipt_unverified", outcome="unknown")
+        verify_invoke_receipt(op, request_key=key, device_ids=device_ids, procedure=procedure, params=params)
         self.record("invoke_accepted", request_key=key, operation_id=op["operation_id"])
         return op["operation_id"]
 

@@ -13,7 +13,7 @@ from scipy.spatial.transform import Rotation
 
 from uni_robot_agent.integrations.piper_x.body.core.arm.eef import coordinate_metadata
 from uni_robot_agent.integrations.piper_x.body.core.arm.arrival import ArrivalWindow
-from uni_robot_agent.integrations.piper_x.body.core.arm.tracking import PoseTrackingGuard
+from uni_robot_agent.integrations.piper_x.body.core.arm.tracking import PoseTrackingGuard, JointTrackingGuard
 from uni_robot_agent.integrations.piper_x.body.core.contract import DeviceError, ErrorCode
 from uni_robot_agent.integrations.piper_x.body.core.manifest import BodyManifest, DeviceManifest, Signal, Procedure, ObservationStreamSpec, num
 from uni_robot_agent.integrations.piper_x.body.core.observations import ObservationBuffer
@@ -22,6 +22,7 @@ from ..config import Installation
 from .identity import verify_can
 from .planning import RobotGeometry
 from .path import ControlSitePath, JointTrajectory
+from .operator_motion import REQUEST_MODELS, parse_request, procedure_params, prepare as prepare_operator_motion
 from .transport import PassiveCan, SdkWriter
 from uni_robot_agent.integrations.piper_x.environment.kinematics import Kinematics, distance, from_eef
 
@@ -118,6 +119,11 @@ class ArmBody:
                     "controller_motion_status_code", "controller_target_reached")},
                 observation_streams={"state": ObservationStreamSpec(["joint_position_rad"])},
                 procedures={
+                    **{name: Procedure(name, "Coordinated operator motion with measured peer holds",
+                        params=procedure_params(name),
+                        required=model.model_json_schema().get("required", []),
+                        permission="lifecycle" if name == "joint_zero" else "operate",
+                        completion="measured_joint_and_gripper_arrival") for name, model in REQUEST_MODELS.items()},
                     "move_eef_group": Procedure("move_eef_group", "Preflight every arm before any dispatch", params={
                         "targets": {"type": "object"}, "max_segments": {"type": "integer", "minimum": 1, "maximum": 24},
                         "segment_m": num(.0001, .06), "max_duration_s": num(.1, 60)},
@@ -171,11 +177,17 @@ class ArmBody:
     def check(self, device_id):
         try:
             data = self.read(device_id)
-            if data["fault"] or self._blocked.is_set():
-                raise RuntimeError("Fault or blocked motion")
+            if data["fault"]:
+                raise RuntimeError("Controller fault")
             if self.execute:
                 self._require_feedback(self._by_device[device_id])
-            return {"readiness": "satisfied", "checks": {"feedback": {"state": "pass"}}, "motion_enabled": self.execute}
+            blocked = self._blocked.is_set()
+            return {"readiness": "unsatisfied" if blocked else "satisfied",
+                "checks": {"feedback": {"state": "pass"}, "controller": {"state": "pass"},
+                           "native_admission": {"state": "fail" if blocked else "pass"}},
+                "motion_enabled": self.execute,
+                "native_stop": {"blocked": blocked, "resume_available": self._resume_stop_id is not None,
+                                "stop_id": (self._stop_receipt or {}).get("stop_id")}}
         except Exception as error:
             return {"readiness": "unsatisfied", "checks": {"feedback": {"state": "fail", "error": str(error)}}}
 
@@ -196,23 +208,26 @@ class ArmBody:
                         execution_outcome="none", stage="preflight") from error
                 time.sleep(.005)
 
-    def _arrival_error(self, name, data, target_q, *, held, require_open=False):
+    def _arrival_error(self, name, data, target_q, *, held, require_open=False,
+                       joint_tolerance=None, target_opening=None, gripper_tolerance=None):
         """Cartesian requests settle at the grasp site; held arms settle in joints."""
         c = self.installation.calibration.arms[name]
         joint_error = float(np.max(np.abs(np.asarray(data["joints_rad"]) - target_q)))
         evidence = {"max_joint_error_rad": joint_error}
         open_ok = True
-        if require_open:
+        if require_open or target_opening is not None:
             width = data["agx_gripper"].get("width_m")
             opening = ((width - c.gripper_closed_m) / (c.gripper_open_m - c.gripper_closed_m)
                        if type(width) in (int, float) and math.isfinite(width) else None)
-            open_ok = opening is not None and abs(1. - opening) <= self.tracking_limits.settle_gripper_opening
+            expected = 1. if target_opening is None else target_opening
+            tolerance = gripper_tolerance or self.tracking_limits.settle_gripper_opening
+            open_ok = opening is not None and abs(expected-opening) <= tolerance
             evidence.update(gripper_opening=opening, gripper_opening_measured=opening is not None,
                             gripper_open_verified=open_ok,
-                            gripper_opening_tolerance=self.tracking_limits.settle_gripper_opening)
+                            gripper_opening_tolerance=tolerance, target_gripper_opening=expected, gripper_target_verified=open_ok)
         if held:
-            evidence["joint_tolerance_rad"] = self.tracking_limits.settle_joint_rad
-            return open_ok and joint_error <= self.tracking_limits.settle_joint_rad, evidence
+            evidence["joint_tolerance_rad"] = joint_tolerance or self.tracking_limits.settle_joint_rad
+            return open_ok and joint_error <= evidence["joint_tolerance_rad"], evidence
         offset = np.asarray(c.T_flange_from_grasp)
         measured = self._measured_flange(name, data) @ offset
         target = self.geometry.fk(name, target_q) @ offset
@@ -291,6 +306,15 @@ class ArmBody:
                 raise DeviceError(ErrorCode.TRACKING_ERROR, "Sustained end-effector tracking deviation",
                     details={"arm": name, "segment": segment, **violation})
 
+    def _check_joint_tracking(self, guards: dict, actual: dict) -> None:
+        for name, guard in guards.items():
+            data = actual[name]
+            stamp = int(data["timing"]["received_monotonic_ns"]) / 1e9
+            violation = guard.check(stamp, data["joints_rad"])
+            if violation:
+                raise DeviceError(ErrorCode.TRACKING_ERROR, "Sustained joint tracking deviation",
+                                  details={"arm": name, **violation})
+
     def health(self):
         return {"ok": not self._closed.is_set(), "robot_id": self.robot.robot_id, "motion_enabled": self.execute}
 
@@ -307,13 +331,16 @@ class ArmBody:
             return self._resume_control(device_ids, params, cancel)
         if not self.execute or self.geometry is None or self._blocked.is_set():
             raise DeviceError(ErrorCode.PRECONDITION_FAILED, "Motion is disabled or blocked")
-        if procedure != "move_eef_group" or set(device_ids) != set(self._by_device):
+        operator_motion = procedure in REQUEST_MODELS
+        if (procedure != "move_eef_group" and not operator_motion) or set(device_ids) != set(self._by_device):
             raise DeviceError(ErrorCode.NOT_SUPPORTED, "Use one coordinated path naming all robot arms")
-        if set(params["targets"]) != set(device_ids):
+        if not operator_motion and set(params["targets"]) != set(device_ids):
             raise DeviceError(ErrorCode.INVALID_ARGUMENTS, "Targets differ from invoked arms")
         with self._planning_lock:
-            deadline = time.monotonic() + params["max_duration_s"]
-            planning_deadline = time.monotonic() + min(8., params["max_duration_s"] / 2)
+            request = parse_request(procedure, params) if operator_motion else None
+            budget = request.max_duration_s if request is not None else params["max_duration_s"]
+            deadline = time.monotonic() + budget
+            planning_deadline = time.monotonic() + min(8., budget / 2)
 
             def checkpoint():
                 if cancel.is_set() or self._blocked.is_set():
@@ -324,20 +351,23 @@ class ArmBody:
             checkpoint()
             before = self._preflight_feedback(self.robot.arms, checkpoint)
             measured = {n: d["joints_rad"] for n, d in before.items()}
-            targets = {n: dict(params["targets"][a.device_id]) for n, a in self.robot.arms.items()}
+            if operator_motion:
+                request, targets = prepare_operator_motion(self.installation, request, before)
+            else:
+                targets = {n: dict(params["targets"][a.device_id]) for n, a in self.robot.arms.items()}
             requested_durations = [target.get("duration_s", .2) for target in targets.values()]
             if any(type(value) not in (float, int) or not np.isfinite(value)
-                   or not .1 <= value <= params["max_duration_s"] for value in requested_durations):
+                   or not .1 <= value <= budget for value in requested_durations):
                 raise DeviceError(ErrorCode.INVALID_ARGUMENTS, "Target duration exceeds the action budget", stage="preflight")
             minimum_duration = max(requested_durations)
             travel_limited = False
             for n, target in targets.items():
-                if "hold_joints" not in target and target.get("target_frame") != self.robot.arms[n].device_id + "/base":
+                if not operator_motion and "hold_joints" not in target and target.get("target_frame") != self.robot.arms[n].device_id + "/base":
                     raise DeviceError(ErrorCode.INVALID_ARGUMENTS, "Wrong native target frame")
                 opening = target.get("gripper_opening")
                 if type(opening) not in (float, int) or not np.isfinite(opening) or not 0 <= opening <= 1:
                     raise DeviceError(ErrorCode.INVALID_ARGUMENTS, "Expected normalized gripper target")
-                if "hold_joints" not in target:
+                if not operator_motion and "hold_joints" not in target:
                     offset = np.asarray(target.get("control_offset_m", [0., 0., 0.]), dtype=float)
                     if offset.shape != (3,) or not np.isfinite(offset).all():
                         raise DeviceError(ErrorCode.INVALID_ARGUMENTS, "Expected three finite control-offset values", stage="preflight")
@@ -354,7 +384,7 @@ class ArmBody:
                         travel_limited = True
             entry_recovery = None
             try:
-                if self.robot.motion_validation == "command_limits":
+                if not operator_motion and self.robot.motion_validation == "command_limits":
                     entry_recovery = self.geometry.entry_recovery(measured)
                 if entry_recovery is not None:
                     if any(data["moving"] is not False for data in before.values()):
@@ -367,6 +397,8 @@ class ArmBody:
                         target["gripper_opening"] = float(np.clip((before[n]["agx_gripper"]["width_m"] - c.gripper_closed_m) /
                             (c.gripper_open_m - c.gripper_closed_m), 0, 1))
                     minimum_duration = .2
+                elif operator_motion:
+                    path = self.geometry.plan_joints(measured, targets, checkpoint=checkpoint)
                 else:
                     path = self.geometry.plan(measured, targets, segment_m=params["segment_m"],
                                               max_segments=params["max_segments"], checkpoint=checkpoint)
@@ -389,7 +421,7 @@ class ArmBody:
             truncated = False
             while trajectory.duration > available:
                 checkpoint()
-                if len(path) <= 2:
+                if operator_motion or len(path) <= 2:
                     raise DeviceError(ErrorCode.LIMIT_VIOLATION,
                         "No checked prefix fits the action duration before dispatch", stage="preflight")
                 path = path[:max(2, (len(path) + 1) // 2)]
@@ -424,6 +456,9 @@ class ArmBody:
                 guards = {n: PoseTrackingGuard(self.tracking_limits,
                     int(data["timing"]["received_monotonic_ns"]) / 1e9, self._tracking_pose(n, data))
                     for n, data in current.items()}
+                joint_guards = {n: JointTrackingGuard(self.tracking_limits,
+                    int(data["timing"]["received_monotonic_ns"])/1e9, data["joints_rad"])
+                    for n, data in current.items() if "target_joints_rad" in targets[n]}
                 actual = current
                 hold_targets = {name: {"hold_joints": path[-1][name]} for name in targets
                                 if "hold_joints" in targets[name]}
@@ -447,10 +482,12 @@ class ArmBody:
                             motion_checkpoint()
                             actual = {n: self._require_feedback(n) for n in measured}
                             self.geometry.check({n: data["joints_rad"] for n, data in actual.items()}, measured=True)
+                            self._check_joint_tracking(joint_guards, actual)
                             self._update_holds(monitors, actual)
                             self._check_pose_tracking(guards, actual, segment=tick)
                         actual = {n: self._require_feedback(n) for n in measured}
                         self.geometry.check({n: data["joints_rad"] for n, data in actual.items()}, measured=True)
+                        self._check_joint_tracking(joint_guards, actual)
                         self._update_holds(monitors, actual)
                         self._check_pose_tracking(guards, actual, segment=tick)
                         measured_tick = {n: np.asarray(data["joints_rad"]) for n, data in actual.items()}
@@ -484,9 +521,11 @@ class ArmBody:
                             submitted = True
                             if name not in monitors:
                                 self._hold_references.pop(name, None)
-                            self._writers[name].move(q, opening, c.gripper_effort)
+                            self._writers[name].move(q, None if targets[name].get("preserve_gripper") else opening, c.gripper_effort)
                             record["send_outcome"] = "transport_returned"
                             last_openings[name] = command
+                            if name in joint_guards:
+                                joint_guards[name].sent(time.monotonic(), q)
                             guards[name].sent(time.monotonic(), self._tracking_target(name, q))
                         final_sent_at = time.monotonic()
                         last_target = command_row
@@ -500,14 +539,18 @@ class ArmBody:
                     while time.monotonic() < arrival_deadline:
                         actual = {n: self._require_feedback(n) for n in measured}
                         self.geometry.check({n: data["joints_rad"] for n, data in actual.items()}, measured=True)
+                        self._check_joint_tracking(joint_guards, actual)
                         self._update_holds(monitors, actual)
                         self._check_pose_tracking(guards, actual, segment=completed_ticks)
                         arrivals = {}
                         for n, data in actual.items():
                             stamp = int(data["timing"]["received_monotonic_ns"]) / 1e9
                             require_open = targets[n]["gripper_opening"] == 1. and last_openings[n] == 1.
-                            within, errors = self._arrival_error(n, data, last_target[n], held="hold_joints" in targets[n],
-                                require_open=require_open)
+                            within, errors = self._arrival_error(n, data, last_target[n], held=operator_motion or "hold_joints" in targets[n],
+                                require_open=require_open,
+                                joint_tolerance=request.joint_tolerance_rad if request else None,
+                                target_opening=(targets[n]["gripper_opening"] if operator_motion and not targets[n]["preserve_gripper"] else None),
+                                gripper_tolerance=request.gripper_tolerance if request else None)
                             errors["gripper_arrival_required"] = require_open
                             errors["gripper_opening_deferred"] = targets[n]["gripper_opening"] == 1. and not require_open
                             if entry_recovery is not None:
@@ -531,7 +574,10 @@ class ArmBody:
                                     "prefix_reason": "joint_entry_recovery" if entry_recovery is not None else "measured_start_step" if residual_prefix else
                                         "action_duration" if truncated or duration_prefix else "travel_budget" if travel_limited else None,
                                     "prefix_details": prefix_details,
-                                    "path_reference": "registered_control_site",
+                                    "path_reference": "joint_space" if operator_motion else "registered_control_site",
+                                    "motion_kind": procedure,
+                                    "joint_arrival_verified": operator_motion,
+                                    "request_context": request.request_context.model_dump() if request and request.request_context else None,
                                     "motion_validation": self.robot.motion_validation,
                                     "collision_checked": self.robot.motion_validation == "collision",
                                     "planned_segments": len(trajectory.knots) - 1, "command_ticks": completed_ticks, "planned_duration_s": elapsed,
@@ -552,6 +598,10 @@ class ArmBody:
                     stop = self._stop_all(recoverable=recoverable) if submitted else {"status": "not_dispatched", "physical_stop_guaranteed": False}
                     holds_sent = set(stop.get("devices", {})) == set(self._writers) and all(
                         item.get("hold_command_sent") is True for item in stop["devices"].values())
+                    if submitted and isinstance(error, InterruptedError) and holds_sent and sends_known:
+                        raise DeviceError(ErrorCode.PRECONDITION_FAILED, str(error), stage="execution", execution_outcome="partial",
+                            details={"reason": "cancelled", "stop": stop, "command_trace": command_trace,
+                                     "hold_reports": self._hold_reports(monitors, actual, {})}) from error
                     if (submitted and isinstance(error, DeviceError) and error.code == ErrorCode.TRACKING_ERROR
                             and holds_sent and sends_known):
                         raise DeviceError(error.code, str(error), stage="tracking", execution_outcome="partial",

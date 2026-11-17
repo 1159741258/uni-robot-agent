@@ -95,3 +95,29 @@ class PoseTrackingGuard:
             "violation_s": feedback_at - self.violation_since,
             "allowed_lag_s": self.limits.lag_s,
         }
+
+
+class JointTrackingGuard(PoseTrackingGuard):
+    """Check measured joints against a recent coordinated command with servo lag."""
+
+    def check(self, feedback_at: float, joints: Sequence[float]) -> dict | None:
+        if self.last_feedback_at is not None and feedback_at <= self.last_feedback_at:
+            return None
+        self.last_feedback_at = feedback_at
+        while len(self.commands) > 1 and self.commands[1][0] < feedback_at-self.limits.lag_s:
+            self.commands.popleft()
+        errors = [max(abs(a-b) for a, b in zip(joints, target))
+                  for stamp, target in self.commands if stamp <= feedback_at]
+        if not errors:
+            return None
+        error = min(errors)
+        if error <= self.limits.settle_joint_rad:
+            self.violation_since = None
+            return None
+        if self.violation_since is None:
+            self.violation_since = feedback_at
+        if feedback_at-self.violation_since + 1e-9 < self.limits.violation_s:
+            return None
+        return {"reason": "tracking_deviation", "space": "joint", "max_joint_error_rad": error,
+                "joint_tolerance_rad": self.limits.settle_joint_rad,
+                "tracking_limits": self.limits.to_dict(), "violation_s": feedback_at-self.violation_since}

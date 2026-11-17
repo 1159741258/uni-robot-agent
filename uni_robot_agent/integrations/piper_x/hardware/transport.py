@@ -225,12 +225,14 @@ class SdkWriter:
             q = np.asarray(joints, dtype=float)
             if (q.shape != (6,) or not np.isfinite(q).all()
                     or np.any(q < c.joint_lower) or np.any(q > c.joint_upper)
-                    or not c.gripper_closed_m <= opening_m <= c.gripper_open_m
+                    or opening_m is not None and not c.gripper_closed_m <= opening_m <= c.gripper_open_m
                     or not 0 < effort <= c.gripper_effort):
                 raise ValueError("SDK target exceeds commissioned joint or gripper bounds")
             self.arm.move_j(list(joints))
             if self.arm.has_comm_error():
                 raise RuntimeError("SDK CAN write outcome is unknown")
+            if opening_m is None:
+                return
             if self._stopped.is_set():
                 raise RuntimeError("Stop requested between joint and gripper dispatch")
             self.gripper.move_gripper_m(value=float(opening_m), force=float(effort))
