@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- Retime built-in Piper-X evaluation home requests with an opt-in FK clock.
+  Certify continuous flange/TCP speed and acceleration, angular speed and step
+  limits along the unchanged joint curve. Share `JointTrajectory(...,
+  fk_timing=True)` between native execution and evaluation budgeting. Other
+  motion requests retain their existing timing and commissioned limits.
+
 - Complete Piper-X tracking-stop recovery through an identified native resume
   operation under a new lease, preserving unknown-outcome quarantine and estop
   latches. Recompute shortened-path timing from each checked prefix while

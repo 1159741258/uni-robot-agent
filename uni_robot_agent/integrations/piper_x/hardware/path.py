@@ -9,20 +9,21 @@ from scipy.interpolate import PchipInterpolator
 
 from ..environment.kinematics import bounded_target, distance
 from ..body.core.arm.motion_limits import QUINTIC_PEAK_SPEED, QUINTIC_PEAK_ACCELERATION
+from .timing import TrajectoryTiming
 
 if TYPE_CHECKING:
     from .planning import RobotGeometry
 
 
 class JointTrajectory:
-    """Monotone joint interpolation with one bounded, rest-to-rest time base.
+    """Monotone joint interpolation with legacy timing and an opt-in FK clock.
 
     Every joint stays between its adjacent checked endpoints. Callers must
     preflight the interpolated curve's swept bounds before dispatch.
     """
 
     def __init__(self, path: list[dict[str, np.ndarray]], geometry: RobotGeometry,
-                 minimum_duration: float):
+                 minimum_duration: float, *, fk_timing: bool = False, checkpoint=None):
         self.names = list(path[0])
         values = np.array([[row[name] for name in self.names] for row in path])
         lengths = np.max(np.abs(np.diff(values, axis=0)), axis=(1, 2))
@@ -35,6 +36,13 @@ class JointTrajectory:
             lengths = np.max(np.abs(np.diff(values, axis=0)), axis=(1, 2))
         self.knots = np.r_[0., np.cumsum(lengths) / sum(lengths)]
         self.curve = PchipInterpolator(self.knots, values, axis=0)
+        self._timing = None
+        self.timing = {"method": "serial_bound"}
+        if fk_timing:
+            self._timing = TrajectoryTiming(self, geometry, minimum_duration, checkpoint or (lambda: None))
+            self.duration = self._timing.duration
+            self.timing = self._timing.evidence
+            return
         period = 1 / geometry.installation.robot.control_frequency_hz
         self.duration = max(minimum_duration, period)
         # Bound derivatives analytically on every cubic interval, including
@@ -72,8 +80,9 @@ class JointTrajectory:
         return {name: values[index].copy() for index, name in enumerate(self.names)}
 
     def at(self, fraction: float) -> dict[str, np.ndarray]:
-        blend = fraction**3 * (10 + fraction * (-15 + 6*fraction))
-        return self.at_parameter(blend)
+        parameter = (self._timing.parameter_at(fraction) if self._timing is not None
+                     else fraction**3*(10+fraction*(-15+6*fraction)))
+        return self.at_parameter(parameter)
 
 
 class ControlSitePath:

@@ -1,8 +1,7 @@
 # Piper-X operator and evaluation handoff
 
-The implementation baseline is `3b06905`. Feature discovery and the Python
-source fingerprint identify this build because the package version is still
-`0.2.0`.
+Operator procedures were introduced in `3b06905`. Feature discovery and the Python
+source fingerprint identify a build because the package version is still `0.2.0`.
 
 ## Ownership and discovery
 
@@ -46,7 +45,7 @@ Every procedure accepts the following optional fields.
 | `start_joint_intervals` | Mapping covering every arm, each with six inclusive `[lower, upper]` intervals |
 | `joint_tolerance_rad` | Positive settling tolerance up to `0.2`, bounded by the commissioned native tolerance |
 | `gripper_tolerance` | Positive normalized tolerance below `0.5`, bounded by the commissioned native tolerance |
-| `request_context` | Informational `profile_id` and lowercase 64-character `profile_sha256` |
+| `request_context` | `profile_id` and lowercase 64-character `profile_sha256`; `uni-home` selects the built-in home clock |
 
 `duration_s` must fit inside `max_duration_s`. Native trajectory timing may
 increase the duration for commissioned velocity and acceleration limits.
@@ -55,6 +54,49 @@ calibrated gripper feedback, valid start envelopes and a checked joint trajector
 The trajectory must fit the budget with settling and stopping reserves.
 An over-budget operator request is rejected in preflight. Runtime interruption
 can produce a partial outcome.
+
+## Built-in home timing
+
+`move_joints_group` selects the FK timing clock when
+`request_context.profile_id` is `uni-home`, the evaluation application's built-in
+home identity. Ordinary Agent paths, gripper procedures, `joint_zero`, operator
+`home` and other explicit reset profiles retain their existing timing.
+Permissions, the joint path, peer holds, gripper preservation, trajectory
+preflight, measured connection checks, tracking and stop handling still apply.
+
+The evaluation budget uses the same native entry point as execution.
+
+```python
+trajectory = JointTrajectory(path, geometry, minimum_duration, fk_timing=True)
+motion_duration_s = trajectory.duration
+```
+
+The existing three positional arguments retain legacy timing. Both clocks use
+`at(fraction)` for a fraction of physical trajectory time and
+`at_parameter(parameter)` for the unchanged joint curve. The new clock retains
+rest-to-rest endpoints and varies progress to follow the available local limits.
+It uses the calibrated flange and TCP derivatives, including joint offsets,
+to enforce their translational speed and acceleration, orientation speed,
+joint speed and per-control-period step limits. Limits remain commissioned
+installation values. A flange constraint can require TCP speed below its cap.
+
+The local clock proposal is independently certified over continuous intervals.
+Joint polynomial extrema and quintic derivative bounds give `B1`, `B2` and `B3`,
+the sums of absolute joint derivative bounds. For an enclosing serial-chain
+radius `R`, the spatial jerk bound is
+`R * (B3 + 3*B1*B2 + B1**3)`. For the strictly positive clock derivative
+`g = dt/du`, velocity is `p_u/g` and acceleration is
+`p_uu/g**2 - p_u*g_prime/g**3`. Analytic clock bounds and Taylor remainders
+enclose those quantities between proof points. Both one-sided joint polynomials
+are included at spline knots. Sampling alone does not admit a trajectory.
+
+Adaptive refinement aims for a 0.5 percent enclosure gap and stops at 4096 proof
+intervals. A remaining conservative enclosure is retained when that budget is
+reached. Preflight cancellation and the existing planning deadline also apply.
+The home result adds `trajectory_timing` with method `fk_interval_clock`, proof
+interval count, enclosure gap and per-arm bounds for joint speed, flange/TCP
+speed and acceleration, and orientation speed. This certifies the commanded
+reference. Fresh measured arrival and physical acceptance remain separate facts.
 
 ## Evaluation reset request
 

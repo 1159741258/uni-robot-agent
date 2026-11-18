@@ -206,6 +206,40 @@ class RobotGeometry:
     def fk(self, name, q):
         return self.fk_jacobian(name, q)[0]
 
+    def motion_derivatives(self, name, q, velocity, acceleration):
+        """Exact spatial derivatives of the flange and registered TCP along a joint curve."""
+        calibration = self.installation.calibration.arms[name]
+        frame = np.asarray(calibration.T_base_from_urdf).copy()
+        linear, linear_acceleration = np.zeros(3), np.zeros(3)
+        angular, angular_acceleration = np.zeros(3), np.zeros(3)
+        values = np.asarray(q) + calibration.kinematic_joint_offsets_rad
+        index = 0
+
+        def translate(transform):
+            nonlocal frame, linear, linear_acceleration
+            offset = frame[:3, :3] @ transform[:3, 3]
+            linear = linear + np.cross(angular, offset)
+            linear_acceleration = (linear_acceleration + np.cross(angular_acceleration, offset)
+                                   + np.cross(angular, np.cross(angular, offset)))
+            frame = frame @ transform
+
+        for joint in self._chain:
+            translate(self._origins[joint.get("name")])
+            if joint.get("type") != "fixed":
+                axis = frame[:3, :3] @ self._axes[joint.get("name")]
+                angular_acceleration = (angular_acceleration + axis * acceleration[index]
+                                        + np.cross(angular, axis) * velocity[index])
+                angular = angular + axis * velocity[index]
+                turn = np.eye(4)
+                turn[:3, :3] = Rotation.from_rotvec(self._axes[joint.get("name")] * values[index]).as_matrix()
+                frame = frame @ turn
+                index += 1
+        translate(np.asarray(calibration.T_tip_from_flange))
+        flange_velocity, flange_acceleration = linear.copy(), linear_acceleration.copy()
+        translate(np.asarray(calibration.T_flange_from_grasp))
+        return (np.array([flange_velocity, linear, angular]),
+                np.array([flange_acceleration, linear_acceleration, angular_acceleration]))
+
     @staticmethod
     def _rotation_error_jacobian(vector):
         """SO(3) right-Jacobian inverse for target * current.transpose()."""

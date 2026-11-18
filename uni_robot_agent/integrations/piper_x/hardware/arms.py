@@ -416,7 +416,9 @@ class ArmBody:
             minimum_duration = max(minimum_duration, gripper_duration)
             # Each candidate curve derives its geometric limits independently.
             # Only caller/gripper duration requirements survive prefix selection.
-            trajectory = JointTrajectory(path, self.geometry, minimum_duration)
+            home_timing = bool(procedure == "move_joints_group" and request is not None
+                               and request.request_context is not None and request.request_context.profile_id == "uni-home")
+            trajectory = JointTrajectory(path, self.geometry, minimum_duration, fk_timing=home_timing, checkpoint=checkpoint)
             available = deadline - time.monotonic() - self.robot.stop_timeout_s - self.tracking_limits.settle_timeout_s
             truncated = False
             while trajectory.duration > available:
@@ -425,7 +427,7 @@ class ArmBody:
                     raise DeviceError(ErrorCode.LIMIT_VIOLATION,
                         "No checked prefix fits the action duration before dispatch", stage="preflight")
                 path = path[:max(2, (len(path) + 1) // 2)]
-                trajectory = JointTrajectory(path, self.geometry, minimum_duration)
+                trajectory = JointTrajectory(path, self.geometry, minimum_duration, fk_timing=home_timing, checkpoint=checkpoint)
                 truncated = True
             if entry_recovery is None:
                 self.geometry.check_trajectory(trajectory, checkpoint=checkpoint)
@@ -581,6 +583,7 @@ class ArmBody:
                                     "motion_validation": self.robot.motion_validation,
                                     "collision_checked": self.robot.motion_validation == "collision",
                                     "planned_segments": len(trajectory.knots) - 1, "command_ticks": completed_ticks, "planned_duration_s": elapsed,
+                                    **({"trajectory_timing": trajectory.timing} if home_timing else {}),
                                     "arrival": arrivals,
                                     "hold_reports": self._hold_reports(monitors, actual, arrivals),
                                     "command_trace": command_trace,
