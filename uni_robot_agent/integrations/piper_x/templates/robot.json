@@ -82,5 +82,6 @@
   "feedback_max_age_s": null,
   "feedback_max_skew_s": null,
   "control_frequency_hz": null,
+  "trajectory_frequency_hz": null,
   "max_episode_steps": null
 }

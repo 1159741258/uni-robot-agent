@@ -2,11 +2,33 @@
 
 ## Unreleased
 
+- Add the Clean tool profile to Piper-X, with calibrated RGB and pure RGB
+  environment startup options.
+
+- Support calibrated per-joint Piper-X speed limits in both trajectory clocks
+  and report the certified per-joint bounds in FK timing receipts.
+
+- Reuse Piper-X IK evaluations and skip zero derivatives for held arms during
+  trajectory certification to reduce the time before the first motion command.
+
+- Fit and certify smoother FK speed ramps for Piper-X Cartesian moves and
+  built-in home. Sites can select a denser native trajectory target rate
+  independently of tool steps with `trajectory_frequency_hz`.
+
+- Drain fresh Piper-X CAN feedback bursts during reads. Continuously backlogged
+  or stale feedback still blocks motion under the existing receive limits.
+
+- Apply the continuously bounded FK clock to Piper-X Cartesian moves at the
+  flange and registered grasp site. Check each timed prefix against the
+  remaining operation budget and retain its timing bounds in the Body receipt.
+- Record unfinished episodes that exhaust their wall-time budget as
+  `wall_time_limit`. Keep genuine provider failures and execution uncertainty
+  in their respective categories.
+
 - Retime built-in Piper-X evaluation home requests with an opt-in FK clock.
   Certify continuous flange/TCP speed and acceleration, angular speed and step
   limits along the unchanged joint curve. Share `JointTrajectory(...,
-  fk_timing=True)` between native execution and evaluation budgeting. Other
-  motion requests retain their existing timing and commissioned limits.
+  fk_timing=True)` between native execution and evaluation budgeting.
 
 - Complete Piper-X tracking-stop recovery through an identified native resume
   operation under a new lease, preserving unknown-outcome quarantine and estop

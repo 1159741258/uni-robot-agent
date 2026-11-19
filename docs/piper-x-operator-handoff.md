@@ -59,8 +59,9 @@ can produce a partial outcome.
 
 `move_joints_group` selects the FK timing clock when
 `request_context.profile_id` is `uni-home`, the evaluation application's built-in
-home identity. Ordinary Agent paths, gripper procedures, `joint_zero`, operator
-`home` and other explicit reset profiles retain their existing timing.
+home identity. Cartesian Body requests with a flange or commissioned grasp-site
+reference also use FK timing. Gripper procedures, `joint_zero`, operator
+`home` and other explicit reset profiles use the original serial-chain timing.
 Permissions, the joint path, peer holds, gripper preservation, trajectory
 preflight, measured connection checks, tracking and stop handling still apply.
 
@@ -80,6 +81,20 @@ to enforce their translational speed and acceleration, orientation speed,
 joint speed and per-control-period step limits. Limits remain commissioned
 installation values. A flange constraint can require TCP speed below its cap.
 
+The optional robot setting `native_speed_percent` explicitly applies the
+firmware's movement-speed percentage to both arms at Body startup. Omission
+preserves the existing controller setting and configuration fingerprint.
+Commission this value together with the shared trajectory limits: a retained
+low firmware percentage can prevent the robot from following an otherwise
+valid trajectory. Reset and episode motion use the same value and limits.
+Startup requires fresh stationary feedback, a reached controller target and
+existing CAN joint mode. It sends no joint/gripper targets, restores the already
+observed J mode after the SDK speed setter, and verifies stationary feedback.
+Health reports the requested percentage and a null readback because firmware
+does not expose a percentage acknowledgement. Startup refuses motion admission
+if configuration or verification fails. This does not change motor limits,
+gains, enable state, zero calibration, tracking tolerances or stop handling.
+
 The local clock proposal is independently certified over continuous intervals.
 Joint polynomial extrema and quintic derivative bounds give `B1`, `B2` and `B3`,
 the sums of absolute joint derivative bounds. For an enclosing serial-chain
@@ -93,7 +108,7 @@ are included at spline knots. Sampling alone does not admit a trajectory.
 Adaptive refinement aims for a 0.5 percent enclosure gap and stops at 4096 proof
 intervals. A remaining conservative enclosure is retained when that budget is
 reached. Preflight cancellation and the existing planning deadline also apply.
-The home result adds `trajectory_timing` with method `fk_interval_clock`, proof
+The FK-timed result includes `trajectory_timing` with method `fk_interval_clock`, proof
 interval count, enclosure gap and per-arm bounds for joint speed, flange/TCP
 speed and acceleration, and orientation speed. This certifies the commanded
 reference. Fresh measured arrival and physical acceptance remain separate facts.

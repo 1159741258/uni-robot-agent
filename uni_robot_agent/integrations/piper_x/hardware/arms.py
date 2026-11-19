@@ -23,7 +23,7 @@ from .identity import verify_can
 from .planning import RobotGeometry
 from .path import ControlSitePath, JointTrajectory
 from .operator_motion import REQUEST_MODELS, parse_request, procedure_params, prepare as prepare_operator_motion
-from .transport import PassiveCan, SdkWriter
+from .transport import FeedbackUnavailable, PassiveCan, SdkWriter
 from uni_robot_agent.integrations.piper_x.environment.kinematics import Kinematics, distance, from_eef
 
 
@@ -37,6 +37,7 @@ class ArmBody:
         self.execute = execute
         self._cleanup = ExitStack()
         self._blocked = threading.Event()
+        self._health_blocked = threading.Event()
         self._planning_lock = threading.Lock()
         self._dispatch_lock = threading.Lock()
         self._stop_lock = threading.Lock()
@@ -45,6 +46,7 @@ class ArmBody:
         self.tracking_limits = self.robot.tracking_limits
         self._hold_references: dict[str, dict] = {}
         self._readers, self._writers = {}, {}
+        self._native_speed_configuration = {}
         self._by_device = {a.device_id: name for name, a in self.robot.arms.items()}
         self._histories = {d: ObservationBuffer() for d in self._by_device}
         self._last_stamp = {}
@@ -75,7 +77,7 @@ class ArmBody:
                     deadline = time.monotonic() + self.robot.action_timeout_s
                     while True:
                         try:
-                            self._require_feedback(name)
+                            self._require_feedback(name, initializing=True)
                             break
                         except RuntimeError:
                             if time.monotonic() >= deadline:
@@ -84,6 +86,10 @@ class ArmBody:
                     writer = SdkWriter(self.installation, name)
                     self._cleanup.callback(writer.close)
                     self._writers[name] = writer
+                if self.robot.native_speed_percent is not None:
+                    for name, writer in self._writers.items():
+                        self._native_speed_configuration[name] = writer.configure_speed(
+                            self.robot.native_speed_percent, lambda name=name: self._require_feedback(name))
         except BaseException:
             self._cleanup.close()
             raise
@@ -166,12 +172,31 @@ class ArmBody:
                 "controller_motion_status_code": data.get("controller_motion_status_code"),
                 "controller_target_reached": data.get("controller_target_reached")},
                 "freshness": "fresh", "age_s": data["age_s"], "moving": data["moving"], "timing": data["timing"],
+                "diagnostics": {"joint_driver_status": data.get("joint_driver_status"),
+                    "joint_driver_status_error": data.get("joint_driver_status_error"),
+                    "motors_enabled": data.get("motors_enabled"), "controller_fault": data.get("controller_fault")},
                 "fault": data["fault"], "data_origin": self.data_origin}
 
-    def _require_feedback(self, name):
+    def _require_feedback(self, name, *, initializing: bool = False):
+        # A tracking hold may resume by receipt; a health fault never may.
+        if self._health_blocked.is_set():
+            raise DeviceError(ErrorCode.PRECONDITION_FAILED, "Motor health admission remains blocked for operator recovery")
         data = self._readers[name].read()
-        if data["fault"] or not data["can_control"] or not data["joint_mode"]:
-            raise DeviceError(ErrorCode.PRECONDITION_FAILED, "Commission fault-free CAN joint mode externally; no automatic mode changes")
+        # Initial subscription needs time to collect slower motor frames. This
+        # bounded startup wait grants no write permission and never clears a fault.
+        if (initializing and data.get("motors_enabled") is None
+                and data.get("controller_fault") is False and data["can_control"] and data["joint_mode"]):
+            raise FeedbackUnavailable(data.get("joint_driver_status_error") or "Waiting for initial motor feedback")
+        if (data["fault"] or data.get("motors_enabled") is not True
+                or not data["can_control"] or not data["joint_mode"]):
+            self._health_blocked.set()
+            self._blocked.set()
+            raise DeviceError(ErrorCode.PRECONDITION_FAILED,
+                "Fault-free enabled motors and CAN joint mode required; operator recovery required",
+                details={"arm": name, "fault": data["fault"], "motors_enabled": data.get("motors_enabled"),
+                    "joint_driver_status_error": data.get("joint_driver_status_error"),
+                    "joint_driver_status": data.get("joint_driver_status")},
+                recovery={"action": "Inspect hardware and restart the Body after operator recovery; never replay motion"})
         return data
 
     def check(self, device_id):
@@ -186,7 +211,7 @@ class ArmBody:
                 "checks": {"feedback": {"state": "pass"}, "controller": {"state": "pass"},
                            "native_admission": {"state": "fail" if blocked else "pass"}},
                 "motion_enabled": self.execute,
-                "native_stop": {"blocked": blocked, "resume_available": self._resume_stop_id is not None,
+                "native_stop": {"blocked": blocked, "resume_available": self._resume_stop_id is not None and not self._health_blocked.is_set(),
                                 "stop_id": (self._stop_receipt or {}).get("stop_id")}}
         except Exception as error:
             return {"readiness": "unsatisfied", "checks": {"feedback": {"state": "fail", "error": str(error)}}}
@@ -316,7 +341,8 @@ class ArmBody:
                                   details={"arm": name, **violation})
 
     def health(self):
-        return {"ok": not self._closed.is_set(), "robot_id": self.robot.robot_id, "motion_enabled": self.execute}
+        return {"ok": not self._closed.is_set(), "robot_id": self.robot.robot_id, "motion_enabled": self.execute,
+                "native_speed_configuration": self._native_speed_configuration}
 
     def read_observation_at(self, device_id, stream, at, *, mode="bracket", max_gap_s=.05, include=None):
         if stream != "state":
@@ -361,6 +387,7 @@ class ArmBody:
                 raise DeviceError(ErrorCode.INVALID_ARGUMENTS, "Target duration exceeds the action budget", stage="preflight")
             minimum_duration = max(requested_durations)
             travel_limited = False
+            cartesian_offsets = {}
             for n, target in targets.items():
                 if not operator_motion and "hold_joints" not in target and target.get("target_frame") != self.robot.arms[n].device_id + "/base":
                     raise DeviceError(ErrorCode.INVALID_ARGUMENTS, "Wrong native target frame")
@@ -371,6 +398,7 @@ class ArmBody:
                     offset = np.asarray(target.get("control_offset_m", [0., 0., 0.]), dtype=float)
                     if offset.shape != (3,) or not np.isfinite(offset).all():
                         raise DeviceError(ErrorCode.INVALID_ARGUMENTS, "Expected three finite control-offset values", stage="preflight")
+                    cartesian_offsets[n] = offset
                     start = self.geometry.fk(n, measured[n])
                     goal = from_eef(target["target_position_m"], target["target_rpy_rad"])
                     site_path = ControlSitePath(start, goal, target.get("control_offset_m", [0., 0., 0.]))
@@ -418,21 +446,29 @@ class ArmBody:
             # Only caller/gripper duration requirements survive prefix selection.
             home_timing = bool(procedure == "move_joints_group" and request is not None
                                and request.request_context is not None and request.request_context.profile_id == "uni-home")
-            trajectory = JointTrajectory(path, self.geometry, minimum_duration, fk_timing=home_timing, checkpoint=checkpoint)
-            available = deadline - time.monotonic() - self.robot.stop_timeout_s - self.tracking_limits.settle_timeout_s
+            # FK timing certifies the flange and the commissioned grasp site.
+            registered_path = bool(cartesian_offsets) and all(
+                not offset.any() or np.array_equal(offset, np.asarray(
+                    self.installation.calibration.arms[name].T_flange_from_grasp)[:3, 3])
+                for name, offset in cartesian_offsets.items())
+            fk_timing = home_timing or (registered_path and entry_recovery is None)
+            if fk_timing and self.robot.trajectory_frequency_hz is not None:
+                period = 1 / self.robot.trajectory_frequency_hz
+            trajectory = JointTrajectory(path, self.geometry, minimum_duration, fk_timing=fk_timing, checkpoint=checkpoint)
+            execution_deadline = deadline - self.robot.stop_timeout_s - self.tracking_limits.settle_timeout_s
             truncated = False
-            while trajectory.duration > available:
+            while trajectory.duration > execution_deadline - time.monotonic():
                 checkpoint()
                 if operator_motion or len(path) <= 2:
                     raise DeviceError(ErrorCode.LIMIT_VIOLATION,
                         "No checked prefix fits the action duration before dispatch", stage="preflight")
                 path = path[:max(2, (len(path) + 1) // 2)]
-                trajectory = JointTrajectory(path, self.geometry, minimum_duration, fk_timing=home_timing, checkpoint=checkpoint)
+                trajectory = JointTrajectory(path, self.geometry, minimum_duration, fk_timing=fk_timing, checkpoint=checkpoint)
                 truncated = True
             if entry_recovery is None:
                 self.geometry.check_trajectory(trajectory, checkpoint=checkpoint)
             checkpoint()
-            if trajectory.duration > deadline - time.monotonic() - self.robot.stop_timeout_s - self.tracking_limits.settle_timeout_s:
+            if trajectory.duration > execution_deadline - time.monotonic():
                 raise DeviceError(ErrorCode.LIMIT_VIOLATION,
                     "Trajectory preflight exhausted the execution budget", stage="preflight")
             with self._dispatch_lock:
@@ -478,8 +514,10 @@ class ArmBody:
 
                         end = min(max(path_started_at + tick * tick_s, next_command_at),
                                   deadline - self.robot.stop_timeout_s)
-                        while time.monotonic() < end:
-                            if cancel.wait(min(.005, max(0., end - time.monotonic()))):
+                        command_row = trajectory.at(tick / ticks)
+                        while True:
+                            remaining = end - time.monotonic()
+                            if remaining > 0 and cancel.wait(min(.005, remaining)):
                                 raise InterruptedError("Path interrupted")
                             motion_checkpoint()
                             actual = {n: self._require_feedback(n) for n in measured}
@@ -487,13 +525,9 @@ class ArmBody:
                             self._check_joint_tracking(joint_guards, actual)
                             self._update_holds(monitors, actual)
                             self._check_pose_tracking(guards, actual, segment=tick)
-                        actual = {n: self._require_feedback(n) for n in measured}
-                        self.geometry.check({n: data["joints_rad"] for n, data in actual.items()}, measured=True)
-                        self._check_joint_tracking(joint_guards, actual)
-                        self._update_holds(monitors, actual)
-                        self._check_pose_tracking(guards, actual, segment=tick)
+                            if time.monotonic() >= end:
+                                break
                         measured_tick = {n: np.asarray(data["joints_rad"]) for n, data in actual.items()}
-                        command_row = trajectory.at(tick / ticks)
                         if not self.geometry.check_measured_segment(measured_tick, command_row, checkpoint=motion_checkpoint):
                             prefix_details = {"tick": tick,
                                 "connections": self.geometry.command_step_evidence(measured_tick, command_row)}
@@ -583,7 +617,8 @@ class ArmBody:
                                     "motion_validation": self.robot.motion_validation,
                                     "collision_checked": self.robot.motion_validation == "collision",
                                     "planned_segments": len(trajectory.knots) - 1, "command_ticks": completed_ticks, "planned_duration_s": elapsed,
-                                    **({"trajectory_timing": trajectory.timing} if home_timing else {}),
+                                    "command_frequency_hz": 1 / period,
+                                    **({"trajectory_timing": trajectory.timing} if fk_timing else {}),
                                     "arrival": arrivals,
                                     "hold_reports": self._hold_reports(monitors, actual, arrivals),
                                     "command_trace": command_trace,
@@ -633,8 +668,8 @@ class ArmBody:
                     if data["moving"] is not False or stamp <= int(stop["held_at_monotonic_ns"]):
                         raise RuntimeError("Fresh stationary feedback after the group hold is required")
                     writer.resume(lambda name=name: self._require_feedback(name))
-                if cancel.is_set():
-                    raise RuntimeError("Control recovery cancelled")
+                if cancel.is_set() or self._health_blocked.is_set():
+                    raise RuntimeError("Control recovery cancelled or motor health admission blocked")
             except Exception as error:
                 for writer in self._writers.values():
                     writer.block()

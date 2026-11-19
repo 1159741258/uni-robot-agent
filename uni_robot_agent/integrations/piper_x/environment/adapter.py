@@ -107,7 +107,8 @@ class Adapter:
                 joint_names=arm.joint_names, joint_tracking_tolerance_rad=arm.tracking_tolerance_rad)
                 for name, arm in config.arms.items()],
             cameras=[CameraDescription(name=name, role="scene" if camera.parent == "world" else "wrist",
-                has_calibration=camera.T_parent_from_optical is not None)
+                has_depth=config.depth_enabled,
+                has_calibration=config.calibration_enabled and camera.T_parent_from_optical is not None)
                 for name, camera in config.cameras.items()],
             control_frequency_hz=config.control_frequency_hz, max_episode_steps=config.max_episode_steps,
             # The service already publishes one snapshot per request; a smaller

@@ -16,12 +16,17 @@ import time
 
 import numpy as np
 
-from ..environment.inspect import CAN_FILTER, CAN_FRAME, FEEDBACK_IDS, STANDARD_DATA_MASK, FeedbackWindow
+from ..environment.inspect import (
+    ALL_FEEDBACK_IDS, CAN_FILTER, CAN_FRAME, FEEDBACK_IDS, STANDARD_DATA_MASK,
+    FeedbackUnavailable, FeedbackWindow,
+)
 from uni_robot_agent.integrations.piper_x.body.core.timing import host_clock_id
 
 SO_TIMESTAMPNS = getattr(socket, "SO_TIMESTAMPNS", 35)
 SO_RXQ_OVFL = getattr(socket, "SO_RXQ_OVFL", 40)
 TIMESPEC = struct.Struct("=qq")
+# Release the receive lock regularly even if the CAN producer never falls idle.
+RECEIVE_BATCH_SIZE = 32
 
 
 def kernel_received_at(ancillary: list[tuple[int, int, bytes]], realtime_ns: int,
@@ -34,10 +39,6 @@ def kernel_received_at(ancillary: list[tuple[int, int, bytes]], realtime_ns: int
             if seconds >= 0 and 0 <= nanos < 1_000_000_000 and age >= -1_000_000:
                 return monotonic_ns - max(0, age)
     raise FeedbackUnavailable("Missing, invalid or future kernel CAN timestamp")
-
-
-class FeedbackUnavailable(RuntimeError):
-    """No coherent sample currently satisfies the configured receive bounds."""
 
 
 class PassiveCan:
@@ -55,12 +56,12 @@ class PassiveCan:
         self.bus = socket.socket(socket.PF_CAN, socket.SOCK_RAW, socket.CAN_RAW)
         try:
             self.bus.setsockopt(socket.SOL_CAN_RAW, socket.CAN_RAW_FILTER,
-                b"".join(CAN_FILTER.pack(i, STANDARD_DATA_MASK) for i in FEEDBACK_IDS))
+                b"".join(CAN_FILTER.pack(i, STANDARD_DATA_MASK) for i in ALL_FEEDBACK_IDS))
             self.bus.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 2 * 1024 * 1024)
             self.bus.setsockopt(socket.SOL_SOCKET, SO_TIMESTAMPNS, 1)
             self.bus.setsockopt(socket.SOL_SOCKET, SO_RXQ_OVFL, 1)
             self.bus.bind((interface,))
-            self.bus.settimeout(.05)
+            self.bus.setblocking(False)
         except BaseException:
             self.bus.close()
             raise
@@ -70,48 +71,62 @@ class PassiveCan:
     def _receive(self):
         while not self.stop_event.is_set():
             try:
-                frame, ancillary, flags, _ = self.bus.recvmsg(
-                    CAN_FRAME.size, socket.CMSG_SPACE(TIMESPEC.size) + socket.CMSG_SPACE(4))
-            except TimeoutError:
-                continue
+                if select.select([self.bus], [], [], .05)[0]:
+                    with self.lock:
+                        self._drain()
             except OSError as error:
                 with self.lock:
                     self.receive_error = str(error)
+                    self.stop_event.set()
                 return
-            before = time.monotonic_ns()
-            wall, mono = time.time_ns(), time.monotonic_ns()
-            with self.lock:
-                try:
-                    if len(frame) != CAN_FRAME.size or flags & (socket.MSG_TRUNC | socket.MSG_CTRUNC):
-                        raise FeedbackUnavailable("Truncated CAN feedback or timestamp")
-                    if flags & socket.MSG_DONTROUTE:
-                        continue
-                    received = kernel_received_at(ancillary, wall, mono)
-                    for level, kind, data in ancillary:
-                        if level == socket.SOL_SOCKET and kind == SO_RXQ_OVFL and len(data) == 4:
-                            self.socket_drops = max(self.socket_drops, struct.unpack("=I", data)[0])
-                except FeedbackUnavailable as error:
-                    self.receive_error = str(error)
-                    self.window.latest.clear()
-                    continue
-                self.max_receive_delay_s = max(self.max_receive_delay_s, (mono - received) / 1e9)
-                self.window.accept(frame, received / 1e9)
-                if CAN_FRAME.unpack(frame)[0] != 0x2A7:
-                    continue
-                report = self.window.report(now=mono / 1e9, elapsed=1,
-                    max_age=self.max_age_s, max_skew=self.max_skew_s)
-                if not report["feedback_complete_and_recent"]:
-                    continue
-                self.receive_error = None
-                # Timestamp the complete observation by its oldest fragment.
-                # Queued pre-command fragments cannot acknowledge a new command.
-                received = round(min(stamp for stamp, _ in self.window.latest.values()) * 1e9)
-                source_wall = wall - (mono - received)
-                self.history.append({"joint_position_rad": report["decoded_feedback"]["joints_rad"],
-                    "timing": {"clock_id": host_clock_id(), "source_clock": "unix_realtime",
-                        "source_semantics": "host_can_kernel_receive", "source_timestamp_ns": str(source_wall),
-                        "received_realtime_ns": str(source_wall), "received_monotonic_ns": str(received),
-                        "clock_pair_span_ns": str(mono - before)}})
+
+    def _drain(self) -> bool:
+        """Consume a bounded batch under the lock. Only EAGAIN proves the queue empty."""
+        ancillary_size = socket.CMSG_SPACE(TIMESPEC.size) + socket.CMSG_SPACE(4)
+        for _ in range(RECEIVE_BATCH_SIZE):
+            try:
+                frame, ancillary, flags, _ = self.bus.recvmsg(CAN_FRAME.size, ancillary_size)
+            except BlockingIOError:
+                return True
+            self._accept_frame(frame, ancillary, flags)
+        return False
+
+    def _accept_frame(self, frame, ancillary, flags):
+        before = time.monotonic_ns()
+        wall, mono = time.time_ns(), time.monotonic_ns()
+        try:
+            if len(frame) != CAN_FRAME.size or flags & (socket.MSG_TRUNC | socket.MSG_CTRUNC):
+                raise FeedbackUnavailable("Truncated CAN feedback or timestamp")
+            if flags & socket.MSG_DONTROUTE:
+                return
+            received = kernel_received_at(ancillary, wall, mono)
+            for level, kind, data in ancillary:
+                if level == socket.SOL_SOCKET and kind == SO_RXQ_OVFL and len(data) == 4:
+                    self.socket_drops = max(self.socket_drops, struct.unpack("=I", data)[0])
+        except FeedbackUnavailable as error:
+            self.receive_error = str(error)
+            self.window.latest.clear()
+            return
+        self.max_receive_delay_s = max(self.max_receive_delay_s, (mono - received) / 1e9)
+        self.window.accept(frame, received / 1e9)
+        identifier, length, _ = CAN_FRAME.unpack(frame)
+        if identifier != 0x2A7 or length != 8:
+            return
+        report = self.window.report(now=mono / 1e9, elapsed=1,
+            max_age=self.max_age_s, max_skew=self.max_skew_s)
+        if not report["feedback_complete_and_recent"]:
+            return
+        self.receive_error = None
+        # Timestamp the complete observation by its oldest fragment.
+        # Queued pre-command fragments cannot acknowledge a new command.
+        # Slower motor status has its own age bound, never a pose timestamp.
+        received = round(min(self.window.latest[i][0] for i in FEEDBACK_IDS) * 1e9)
+        source_wall = wall - (mono - received)
+        self.history.append({"joint_position_rad": report["decoded_feedback"]["joints_rad"],
+            "timing": {"clock_id": host_clock_id(), "source_clock": "unix_realtime",
+                "source_semantics": "host_can_kernel_receive", "source_timestamp_ns": str(source_wall),
+                "received_realtime_ns": str(source_wall), "received_monotonic_ns": str(received),
+                "clock_pair_span_ns": str(mono - before)}})
 
     def read(self):
         # A reader may run between fragments of a CAN update. Wait only for
@@ -128,7 +143,15 @@ class PassiveCan:
 
     def _read_once(self):
         with self.lock:
-            if self.receive_error or select.select([self.bus], [], [], 0)[0]:
+            if self.stop_event.is_set():
+                raise FeedbackUnavailable(self.receive_error or "CAN feedback receiver stopped")
+            # Participate in draining so a fresh burst need not wait for the
+            # background thread to be scheduled between two reader polls.
+            try:
+                caught_up = self._drain()
+            except OSError as error:
+                raise FeedbackUnavailable(str(error)) from error
+            if self.receive_error or not caught_up:
                 raise FeedbackUnavailable(self.receive_error or "CAN receive backlog pending")
             report = self.window.report(now=time.monotonic(), elapsed=1,
                 max_age=self.max_age_s, max_skew=self.max_skew_s)
@@ -143,7 +166,7 @@ class PassiveCan:
             age = (time.monotonic_ns() - int(history[-1]["timing"]["received_monotonic_ns"])) / 1e9
             if age > self.max_age_s:
                 raise FeedbackUnavailable("Joint feedback stopped")
-            status = bytes.fromhex(d["arm_status_payload_hex"])
+            control = report["controller_status"]
             measured_motion = np.ptp(np.array([h["joint_position_rad"] for h in recent]), axis=0).max() > .001
             return {**d, "timing": history[-1]["timing"], "joint_history": history, "age_s": age,
                     "timestamp_source": "kernel_rx_realtime_to_monotonic",
@@ -151,10 +174,11 @@ class PassiveCan:
                     # Target arrival is a controller diagnostic, not velocity.
                     # After manual recovery it may remain false while joints are still.
                     "moving": bool(measured_motion),
-                    "controller_motion_status_code": status[4],
-                    "controller_target_reached": (status[4] == 0 if status[4] in (0, 1) else None),
-                    "fault": status[1] != 0 or status[6:8] != b"\x00\x00",
-                    "can_control": status[0] == 1, "joint_mode": status[2] == 1}
+                    **control,
+                    "joint_driver_status": report["joint_driver_status"],
+                    "joint_driver_status_error": report["joint_driver_status_error"],
+                    "motors_enabled": report["motors_enabled"],
+                    "fault": (control["controller_fault"] or report["motor_fault"] is not False)}
 
     def close(self):
         self.stop_event.set()
@@ -163,7 +187,7 @@ class PassiveCan:
 
 
 class SdkWriter:
-    """Writes only after external commissioning. Never enable, reset or change mode.
+    """Writes only after commissioning. Never enable, reset or select a new mode.
 
     A send error may occur after frames left the host. Callers must interrupt
     the group and classify the result as unknown, never repeat this write.
@@ -217,6 +241,40 @@ class SdkWriter:
             self.arm.disconnect()
             raise
 
+    def configure_speed(self, percent, feedback):
+        """Apply an explicit installation speed only at a verified idle J target.
+
+        The SDK speed setter uses an invalid-mode sentinel. Restore the already
+        observed J mode immediately; do not change MIT mode or send a target.
+        Firmware has no speed-percent readback, so report requested, not verified.
+        """
+        if type(percent) is not int or not 1 <= percent <= 100:
+            raise ValueError("Expected an integer native speed percent in [1, 100]")
+        with self._write_lock:
+            before = feedback()
+            def stationary(data):
+                return (data["moving"] is False and not data["fault"] and data.get("motors_enabled") is True and data["can_control"]
+                        and data["joint_mode"] and data["controller_target_reached"] is True)
+            if self._stopped.is_set() or not stationary(before):
+                raise RuntimeError("Native speed configuration requires an idle reached J target")
+            self.arm.set_speed_percent(percent)
+            if self.arm.has_comm_error():
+                raise RuntimeError("Native speed-setting transmission outcome is unknown")
+            self.arm.set_motion_mode('j')
+            if self.arm.has_comm_error():
+                raise RuntimeError("Native J-mode restoration outcome is unknown")
+            previous_stamp = int(before["timing"]["received_monotonic_ns"])
+            for _ in range(3):
+                time.sleep(.05)
+                after = feedback()
+                stamp = int(after["timing"]["received_monotonic_ns"])
+                if (not stationary(after) or
+                        stamp <= previous_stamp or
+                        np.max(np.abs(np.asarray(after["joints_rad"]) - before["joints_rad"])) > .002):
+                    raise RuntimeError("Native speed configuration did not preserve fresh stationary feedback")
+                previous_stamp = stamp
+            return {"requested_percent": percent, "readback_percent": None, "stationary_verified": True}
+
     def move(self, joints, opening_m, effort):
         with self._write_lock:
             if self._stopped.is_set():
@@ -250,7 +308,8 @@ class SdkWriter:
         with self._write_lock:
             self._stopped.set()
             data = feedback()
-            if data["fault"] or not data["can_control"] or not data["joint_mode"]:
+            if (data["fault"] or data.get("motors_enabled") is not True
+                    or not data["can_control"] or not data["joint_mode"]):
                 raise RuntimeError("Position hold unavailable in the current controller state")
             q = np.asarray(data["joints_rad"], dtype=float)
             c = self.calibration
@@ -273,7 +332,8 @@ class SdkWriter:
         with self._write_lock:
             data = feedback()
             q = np.asarray(data["joints_rad"], dtype=float)
-            if (data["fault"] or not data["can_control"] or not data["joint_mode"]
+            if (data["fault"] or data.get("motors_enabled") is not True
+                    or not data["can_control"] or not data["joint_mode"]
                     or data["moving"] is not False or self.arm.has_comm_error()
                     or q.shape != (6,) or not np.isfinite(q).all()
                     or np.any(q < self.calibration.joint_lower) or np.any(q > self.calibration.joint_upper)):

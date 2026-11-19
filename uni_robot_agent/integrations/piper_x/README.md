@@ -1,6 +1,6 @@
 # Piper-X
 
-Piper-X connects CAN arms and RealSense cameras to UNI's existing Direct tools.
+Piper-X connects CAN arms and RealSense cameras to UNI's shared Direct and Clean tools.
 The environment follows the mainline ARX ONE lifecycle and `wholepath` contract.
 All Piper-specific code is in this directory; shared tool schemas, planner
 adapters and providers are unchanged.
@@ -147,10 +147,99 @@ A model completion claim is not an external judgment: `task_success` stays null.
 
 For observation-only use, omit `--execute` from preparation/startup and pass
 `--tool-profile readonly` to the official CLI. That profile composes existing
-scene, skill and episode tools only. A Direct session refuses an observation-only
-environment before tool assembly.
+scene, skill and episode tools only. Direct and Clean sessions require an
+execution-enabled environment.
+
+### Clean mode
+
+Start a new execution-enabled environment with `--no-depth` to publish RGB
+and same-frame camera calibration:
+
+```bash
+python -m uni_robot_agent.integrations.piper_x environment \
+  --deployment /path/to/deployment.json --execute --no-depth \
+  --run-id trial-clean-001 --instruction 'Put the two fruits in the basket.' \
+  --output-dir ./environment-runs/trial-clean-001 --host 127.0.0.1 --port 19312
+```
+
+Add `--no-camera-calibration` to that environment command for pure RGB.
+Both modes use the same rectified RGB from the commissioned Body RGB-D stream.
+Pure RGB omits camera intrinsics and extrinsics from all episode snapshots.
+The station uses its commissioned calibration for robot control.
+
+```bash
+uni-robot-agent run --integration piper_x --robot-id YOUR_ROBOT_ID \
+  --env-url http://127.0.0.1:19312 --agent codex --model YOUR_MODEL_ID \
+  --tool-profile clean --output-dir ./runs --monitor
+```
+
+Clean exposes `move`, `hold`, `capture_scene` and `finish` with compact results.
+SAM3 is unnecessary for this profile. See the [shared Clean contract](../../../docs/integrations.md#clean-robot-tools).
 
 ## Motion, stopping and migration
+
+### Receive-only health diagnostics
+
+The standard-library-only `environment/inspect.py` probe reads both coherent
+pose/controller fragments and all six low-speed motor status frames. It shares
+motor/controller decoding with the native transport, without importing or
+constructing a write-capable SDK. Motor frames have their own receive-age bound
+and do not affect pose skew/history sampling.
+
+The Python `inspect()` call retains its existing pose-only subscription unless
+`include_motor_status=True` is supplied. The CLI explicitly enables full motor
+sampling. A pose-only sample never yields a healthy motor verdict.
+
+Diagnostic schema 2 preserves `feedback_complete_and_recent` for pose fragments
+and adds `motor_feedback_complete_and_recent`, `joint_driver_status`, motor
+enable/fault state, `controller_status`, and `feedback_health_ok`. Missing or
+expired motor data produces unknown (`null`) motor health and a diagnostic error,
+not a fabricated healthy or disabled reading. Raw received frames are retained.
+
+Exit code 0 now requires coherent pose feedback, fresh status for every enabled,
+fault-free motor, and a fault-free controller in CAN joint mode. Incomplete or
+unhealthy feedback returns 2; invocation/transport failures return 1. Update
+consumers of schema 1 that previously used pose completeness as the exit check.
+`motion_validated`, hardware identity and firmware validation remain false:
+healthy receive-only feedback grants no motion authorization, proves no stop,
+and clears no existing quarantine. Other processes may still control the bus.
+
+### Native admission and stopping
+
+Native arm feedback requires fresh low-speed status from all six motors
+(`0x261` through `0x266`), in addition to the coherent pose/controller frames.
+Motor status uses kernel receive timestamps and the configured feedback age bound
+independently of pose fragment skew. These slower frames never change joint history
+sampling or its timestamps. Existing bounded CAN draining and backlog checks remain.
+A coherent pose can still be read for diagnostics when motor status is missing
+or stale. In that case motor enable is unknown, the diagnostic error is retained,
+and the aggregate reading is faulted; motion and position holding remain blocked.
+A normal aggregate arm status cannot override a motor overtemperature,
+overcurrent, collision, stall, voltage or driver-error flag. Motion, measured
+position holding, native speed configuration and control
+resumption also require every motor's enable bit. Missing or expired
+motor status fails closed. Body state retains per-motor flags, temperatures
+and receive ages under `diagnostics.joint_driver_status`.
+
+An observed fault, disabled motor or invalid control mode at motion admission
+blocks the arm Body for operator recovery, including when found before the
+first command. This health latch is separate from the recoverable tracking-stop
+latch: `resume_control` may reopen an evidenced tracking hold only while motor
+health remains valid. Later healthy feedback cannot clear a health latch; after
+physical inspection, restart the Body deliberately. Startup waits within the
+existing admission deadline for initial motor frames before constructing writers;
+this wait sends no targets and does not clear observed faults. In-flight failures
+retain the existing group stop and unknown-outcome handling. The native writer never enables motors,
+clears faults or replays a command on reconnect. This does not disable automatic
+behavior in an unrelated ROS controller sharing the hardware; such a controller
+must remain isolated until its own recovery behavior is corrected. These guards
+are CPU-validated and have not been commissioned on hardware.
+
+Integration-local CPU regression (no CAN, SDK or model access):
+
+```bash
+python -m pytest -q uni_robot_agent/integrations/piper_x/tests/test_motor_health.py
+```
 
 `robot.json.motion_validation` selects the native preflight contract. Its
 default, `collision`, preserves the commissioned swept-volume checks and
@@ -214,17 +303,31 @@ residuals, candidate joints and active bounds. Endpoint-only checks try the last
 verified and measured-start seeds and report their limited search basis.
 
 Execution uses componentwise monotone cubic joint interpolation through the
-checked waypoints and one quintic time base for the complete path. The curve's
-swept joint boxes are preflighted again with the configured tracking uncertainty.
-Analytic derivative bounds enforce joint speed, end-effector speed, rotation
-speed and end-effector acceleration limits. Timing includes the calibrated
-flange and grasp-site offsets. Conservative serial-chain radius bounds can
-extend a path's duration. Collinear waypoint refinement preserves its timing.
+checked waypoints. Cartesian moves at the flange or commissioned grasp site
+use the same continuously bounded FK clock as built-in evaluation home.
+The clock varies progress along the curve within the commissioned joint speed,
+joint step, Cartesian speed, acceleration, rotation and step limits. Cartesian
+limits cover both the flange and TCP. The clock uses a uniform phase grid to
+fit smooth speed ramps, then certifies the selected ramp across every IK knot. Body records the bounds in
+`trajectory_timing`. Hold-only paths and requests with another
+control offset use the original serial-chain timing. The swept joint boxes
+are preflighted again with the configured tracking uncertainty.
+An arm calibration can specify `joint_speed_limits_rad_s` with six positive
+values in CAN joint order. Each must be within the arm's commissioned joint
+speed limit. Both trajectory clocks apply the individual limits. The FK
+receipt includes the configured limits and certified speed bounds for each
+joint. Installations that omit the field use the arm-wide joint speed limit.
 Near-bound entry retains its single verified legal endpoint command.
 Each published sample validates the connection from fresh measured joints and
 keeps tracking, stopping and final-arrival verification.
 Command ticks use a fixed time base, including feedback and transport work in
 each period. Feedback checks continue between command submissions.
+The optional robot setting `trajectory_frequency_hz` sets the target rate
+for these certified Cartesian moves and built-in home. It ranges from
+`control_frequency_hz` through 30 Hz and defaults to the control rate.
+For example, a site can select 20 Hz trajectory targets while retaining 10 Hz
+tool steps and hold durations. The receipt reports `command_frequency_hz`.
+Check actual send intervals and tracking under load when commissioning a rate.
 A lagging arm can complete a checked interval through smaller commands. A
 connection that exceeds its bounds ends the acknowledged prefix at the last
 sent target, with `prefix_reason=measured_start_step` and `prefix_details`
@@ -297,8 +400,11 @@ throughout the operation. Interrupted operations retain their hold evidence in
 receipts and shared gripper feedback.
 
 SocketCAN feedback uses kernel RX timestamps converted to the host monotonic
-clock. Buffered frames retain their original age. Pending receive backlog and
-invalid timestamps fail freshness checks. Diagnostics retain receive delay and
+clock. The background receiver and the caller drain the same nonblocking socket
+under one lock. A read can consume a fresh burst itself. It must observe the
+queue empty and pass the existing age and skew checks before using the data.
+Buffered frames retain their kernel receive times. Persistent backlog and
+invalid timestamps still fail freshness checks. Diagnostics retain receive delay and
 socket-drop counts. Observation timestamps use the oldest contributing fragment
 and publish `source_semantics=host_can_kernel_receive`. Upgrade the environment
 and Body together for this timing contract. Existing recorded

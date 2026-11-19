@@ -585,6 +585,10 @@ def _finalize_run(assembly, subscriptions, args, result, error_msg, started, *, 
             failure_category="provider_transport",
             metadata=outcome.metadata,
         )
+    elif (getattr(result, "stop_reason", None) == "wall_time_limit"
+          and not result.success and outcome.accepted and outcome.success is not True):
+        outcome = replace(outcome, accepted=False, failure_category="wall_time_limit")
+        error_msg = error_msg or result.error or "Episode wall-time limit reached"
     # Physical episodes must not be replayed by provider/lifecycle overrides.
     if not assembly.allow_automatic_retry and outcome.retryable:
         outcome = replace(outcome, retryable=False)

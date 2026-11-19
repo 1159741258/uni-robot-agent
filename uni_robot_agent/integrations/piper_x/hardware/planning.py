@@ -257,14 +257,23 @@ class RobotGeometry:
         if initial.shape != (6,) or not np.isfinite(initial).all() or not np.isfinite(target).all():
             raise DeviceError(ErrorCode.INVALID_ARGUMENTS, "IK requires finite joints and target", stage="preflight")
 
+        cached_q = None
+        cached_evaluation = None
+
         def evaluate(q):
+            nonlocal cached_q, cached_evaluation
             if checkpoint is not None:
                 checkpoint()
+            # SciPy asks for the residual and Jacobian separately at the same point.
+            if cached_q is not None and np.array_equal(q, cached_q):
+                return cached_evaluation
             actual, jacobian = self.fk_jacobian(name, q)
             rotation = Rotation.from_matrix(target[:3, :3] @ actual[:3, :3].T).as_rotvec()
             residual = np.r_[target[:3, 3] - actual[:3, 3], rotation * .15]
             derivative = np.vstack((-jacobian[:3], -.15 * self._rotation_error_jacobian(rotation) @ jacobian[3:]))
-            return residual, derivative
+            cached_q = q.copy()
+            cached_evaluation = residual, derivative
+            return cached_evaluation
 
         seed = np.clip(initial, lower, upper)
         residual, _ = evaluate(seed)

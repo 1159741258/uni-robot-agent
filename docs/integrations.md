@@ -49,7 +49,7 @@ supplies third-party binaries, meshes and calibration as described in its
 Public support for **Franka** is **Coming soon**.
 
 `piper_x` provides a separate Piper-X Body runtime and environment adapter using
-the same Direct tools and `wholepath` contract. It includes an observation-only
+the shared Direct and Clean tools and `wholepath` contract. It includes an observation-only
 `readonly` tool profile and explicit per-station identity/calibration manifests.
 See [Piper-X](../uni_robot_agent/integrations/piper_x/README.md) for preparation,
 official CLI commands, migration details and hardware validation status.
@@ -141,8 +141,8 @@ See [runtime defaults](running.md#single-episode-cli) for capability selection.
 
 ### Clean robot tools
 
-All eight gripper integrations support `--tool-profile clean`: RoboDojo,
-RoboUse, RoboLab, RoboTwin, LIBERO-Plus, LIBERO-PRO, RMBench and CALVIN.
+RoboDojo, RoboUse, RoboLab, RoboTwin, LIBERO-Plus, LIBERO-PRO, RMBench, CALVIN
+and Piper-X support `--tool-profile clean`.
 The former `--tool-profile minimal` remains a compatibility alias; CLI and Python
 configuration resolve it to `clean`, including saved run metadata.
 It exposes `move`, `hold`, `capture_scene` and `finish`, reusing the same schemas, controllers,
@@ -155,11 +155,11 @@ skill writing, observation profiles and Code as Policy are rejected. Planner
 SDK native computation/file tools retain their existing configuration. Direct
 remains the default; Direct/Hybrid tool visibility and scheduling are unchanged.
 
-Start the environment with depth disabled (for example RoboDojo `--no-depth`).
+Start the environment with depth disabled (for example `--no-depth` on RoboDojo or Piper-X).
 An external `--env-url` must already describe a depth-disabled service. Clean
 supports calibrated RGB and cameras that explicitly declare no calibration;
 it does not expose a depth setting or silently change the connected service.
-Initial input includes RGB images, measured robot state and per-image calibration.
+Initial input includes RGB images, measured robot state and per-image calibration when available.
 Codex, Claude Code, Gemini CLI, OpenCode and Antigravity accept these images as
 multimodal user input. The shared artifact store retains images and snapshot
 manifests; `initial_observation.json` records the initial image/state references.
@@ -172,8 +172,8 @@ absolute `image_path`; image attachments remain unchanged. Snapshot artifact IDs
 are opaque references, not local image filenames. Other profiles retain
 `observation_path` and `camera_calibration`.
 
-All eight integrations publish robot reference files independently of the tool
-profile. Initial input lists their exact local paths, media types and SHA-256
+The eight simulator integrations listed above publish robot reference files
+independently of the tool profile. Initial input lists their exact local paths, media types and SHA-256
 hashes in `robot_resources`; the list is saved as `robot_resources.json` and
 returned by scene tools. Native agent file tools may read those exact paths.
 Existing `robot_calibration_path`, hash and `robot_manual` scene fields remain.
@@ -203,10 +203,11 @@ agent views, retain null matrices instead of fabricated geometry.
 
 ### Camera-calibration ablation
 
-For RoboDojo, add `--no-camera-calibration` at environment startup to disable
-camera intrinsics and extrinsics as well; this option requires `--no-depth`.
-Use `run --deploy local`, `deploy env`, or the native RoboDojo server. The environment
-declares `has_calibration=false`. RoboUse and RoboLab do not support this switch;
+For RoboDojo and Piper-X, add `--no-camera-calibration` at environment startup
+to omit camera intrinsics and extrinsics. This option requires `--no-depth`.
+For RoboDojo, use `run --deploy local`, `deploy env`, or the native RoboDojo server.
+For Piper-X, use the [native environment command](../uni_robot_agent/integrations/piper_x/README.md#clean-mode).
+The environment declares `has_calibration=false`. RoboUse and RoboLab do not support this switch;
 explicit calibration overrides are rejected for those integrations and for actor
 or SAM3 deployment. In `run --env-url` mode, configure the external service at
 startup instead; the agent connection cannot change its camera capabilities.

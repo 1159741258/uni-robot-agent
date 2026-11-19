@@ -6,7 +6,7 @@ import math
 from typing import TYPE_CHECKING, Callable
 
 import numpy as np
-from scipy.interpolate import PchipInterpolator
+from scipy.interpolate import CubicHermiteSpline
 from scipy.optimize import brentq
 
 from ..body.core.contract import DeviceError, ErrorCode
@@ -51,9 +51,12 @@ class TrajectoryTiming:
     def __init__(self, trajectory: JointTrajectory, geometry: RobotGeometry,
                  minimum_duration: float, checkpoint: Callable[[], None]):
         self.trajectory, self.geometry = trajectory, geometry
+        self.joint_speed_limits = trajectory.joint_speed_limits
         self.checkpoint = checkpoint
         self.period = 1 / geometry.installation.robot.control_frequency_hz
         self.samples = {}
+        # All nonconstant coefficients are zero for an arm held throughout the path.
+        self.moving_arms = np.any(trajectory.curve.c[:3], axis=(0, 1, 3))
         self.limits = [geometry.installation.calibration.arms[n].motion_limits for n in trajectory.names]
         self.radii = []
         for name in trajectory.names:
@@ -62,22 +65,11 @@ class TrajectoryTiming:
             self.radii.append(np.array([flange, flange + np.linalg.norm(np.asarray(calibration.T_flange_from_grasp)[:3, 3]), 1.]))
         knots = [brentq(lambda u: blend(u)-s, 0., 1., xtol=5e-15)
                  for s in trajectory.knots[1:-1]]
-        nodes = np.unique(np.r_[np.linspace(0., 1., 129), knots])
-        density = []
-        for u in nodes:
-            qd, velocity, _ = self.sample(u)
-            density.append(self.factor(np.max(np.abs(qd), axis=1), np.linalg.norm(velocity, axis=2),
-                                       np.zeros((len(self.limits), 2))))
-        density = np.maximum(density, max(max(density) * .2, self.period))
-        times = np.r_[0., np.cumsum(np.diff(nodes) * (density[:-1]+density[1:])/2)]
-        self.clock = PchipInterpolator(nodes, times)
-        # PCHIP is monotone. Mixing in a linear clock makes its derivative
-        # strictly positive even where a monotone cubic can have zero slope.
-        self.clock.c *= .99
-        self.clock.c[2] += .01*times[-1]
-        self.clock.c[3] += .01*times[-1]*nodes[:-1]
+        grid = np.linspace(0., 1., 129)
+        nodes = np.unique(np.r_[grid, knots])
+        self.clock = self._make_clock(grid, nodes)
         self.clock_speed = self.clock.derivative()
-        self.raw_duration = float(times[-1])
+        self.raw_duration = float(self.clock(1.))
         lower = max(minimum_duration, self.period) / self.raw_duration
         intervals = []
         serial = 0
@@ -101,12 +93,55 @@ class TrajectoryTiming:
         bounds = np.max([item[4] for item in intervals], axis=0)
         self.evidence = {"method": "fk_interval_clock", "proof_intervals": len(intervals),
             "relative_gap": max(0., -intervals[0][0]/lower-1),
-            "arms": {name: {"joint_speed_rad_s": float(bounds[i, 0]/scale),
-                "flange_speed_m_s": float(bounds[i, 1]/scale), "tcp_speed_m_s": float(bounds[i, 2]/scale),
-                "rotation_speed_rad_s": float(bounds[i, 3]/scale),
-                "flange_acceleration_m_s2": float(bounds[i, 4]/scale**2),
-                "tcp_acceleration_m_s2": float(bounds[i, 5]/scale**2)} for i, name in enumerate(trajectory.names)}}
+            "arms": {name: {"joint_speed_rad_s": float(bounds[i, :6].max()/scale),
+                "joint_speed_bounds_rad_s": (bounds[i, :6]/scale).tolist(),
+                "joint_speed_limits_rad_s": self.joint_speed_limits[i].tolist(),
+                "flange_speed_m_s": float(bounds[i, 6]/scale), "tcp_speed_m_s": float(bounds[i, 7]/scale),
+                "rotation_speed_rad_s": float(bounds[i, 8]/scale),
+                "flange_acceleration_m_s2": float(bounds[i, 9]/scale**2),
+                "tcp_acceleration_m_s2": float(bounds[i, 10]/scale**2)} for i, name in enumerate(trajectory.names)}}
         self.samples.clear()
+
+    def _make_clock(self, grid: np.ndarray, proof_nodes: np.ndarray) -> CubicHermiteSpline:
+        # Estimate the cost of several smooth ramps on the same geometric path.
+        # Only the subsequent interval proof sets the dispatch duration.
+        samples = [self.sample(u) for u in proof_nodes]
+        joints = np.abs([sample[0] for sample in samples])
+        velocities = np.asarray([sample[1] for sample in samples])
+        accelerations = np.asarray([sample[2] for sample in samples])
+        joint_step_rates = np.array([limits.joint_step_rad / self.period for limits in self.limits])
+        joint_limits = np.minimum(self.joint_speed_limits, joint_step_rates[:, None])
+        linear_limits = [min(l.eef_speed_m_s, l.eef_step_m / self.period) for l in self.limits]
+        angular_limits = [min(l.eef_rotation_speed_rad_s, l.eef_rotation_step_rad / self.period) for l in self.limits]
+        speed_limits = np.stack((linear_limits, linear_limits, angular_limits), axis=-1)
+        required = np.maximum(np.max(joints / joint_limits, axis=(1, 2)),
+                              np.max(np.linalg.norm(velocities, axis=-1) / speed_limits, axis=(1, 2)))
+        acceleration_limit = np.array([l.eef_accel_m_s2 for l in self.limits])[:, None]
+        density = required[np.searchsorted(proof_nodes, grid)]
+        peak = max(self.period, density.max())
+        best_cost = math.inf
+        best_clock = None
+        # Larger floors give acceleration-limited paths more time to ramp up.
+        # Fit only on a uniform grid: near-coincident IK knots can distort a
+        # fitted clock, but must still be included in the interval proof.
+        for ramp in (.1, .2, .4, .8, 1.6):
+            self.checkpoint()
+            rate = np.hypot(density, max(self.period, ramp * peak))
+            times = np.r_[0., np.cumsum(np.diff(grid) * (rate[:-1] + rate[1:]) / 2)]
+            clock = CubicHermiteSpline(grid, times, rate)
+            g = clock(proof_nodes, 1)
+            gp = clock(proof_nodes, 2)
+            rate_at_nodes = g[:, None, None, None]
+            acceleration = (accelerations[:, :, :2] / rate_at_nodes**2
+                            - velocities[:, :, :2] * (gp / g**3)[:, None, None, None])
+            scale = max(np.max(required / g),
+                        np.sqrt(np.max(np.linalg.norm(acceleration, axis=-1) / acceleration_limit)))
+            cost = times[-1] * scale
+            if cost < best_cost:
+                best_cost, best_clock = cost, clock
+        if best_clock is None:
+            raise DeviceError(ErrorCode.LIMIT_VIOLATION, "No finite FK clock proposal", stage="preflight")
+        return best_clock
 
     def sample(self, u: float, index: int | None = None) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
         s = blend(u)
@@ -121,16 +156,19 @@ class TrajectoryTiming:
             first, second, _ = blend_derivatives(u)
             qd = (3*a*x*x+2*b*x+c)*first
             qdd = (6*a*x+2*b)*first**2 + (3*a*x*x+2*b*x+c)*second
-            motion = [self.geometry.motion_derivatives(name, q[i], qd[i], qdd[i])
-                      for i, name in enumerate(self.trajectory.names)]
-            self.samples[key] = qd, np.array([m[0] for m in motion]), np.array([m[1] for m in motion])
+            velocity = np.zeros((len(self.trajectory.names), 3, 3))
+            acceleration = np.zeros_like(velocity)
+            for i, name in enumerate(self.trajectory.names):
+                if self.moving_arms[i]:
+                    velocity[i], acceleration[i] = self.geometry.motion_derivatives(name, q[i], qd[i], qdd[i])
+            self.samples[key] = qd, velocity, acceleration
         return self.samples[key]
 
     def factor(self, joints: np.ndarray, speed: np.ndarray, acceleration: np.ndarray) -> float:
         requirements = [0.]
         for i, limits in enumerate(self.limits):
-            requirements.extend((joints[i]/limits.joint_speed_rad_s,
-                self.period*joints[i]/limits.joint_step_rad,
+            requirements.extend((float((joints[i]/self.joint_speed_limits[i]).max()),
+                self.period*float(joints[i].max())/limits.joint_step_rad,
                 max(speed[i, :2])/limits.eef_speed_m_s,
                 self.period*max(speed[i, :2])/limits.eef_step_m,
                 speed[i, 2]/limits.eef_rotation_speed_rad_s,
@@ -142,7 +180,7 @@ class TrajectoryTiming:
         middle, half = (left+right)/2, (right-left)/2
         qd, velocity, acceleration = self.sample(middle)
         g, gp = float(self.clock_speed(middle)), float(self.clock_speed(middle, 1))
-        observed = self.factor(np.max(np.abs(qd/g), axis=1), np.linalg.norm(velocity/g, axis=2),
+        observed = self.factor(np.abs(qd/g), np.linalg.norm(velocity/g, axis=2),
                                np.linalg.norm(acceleration/g**2-velocity*gp/g**3, axis=2)[:, :2])
         clock_index = min(len(self.clock.x)-2, np.searchsorted(self.clock.x, middle, side="right")-1)
         a, b, c, _ = self.clock.c[:, clock_index]
@@ -179,10 +217,10 @@ class TrajectoryTiming:
                 dv = acc/g-v*gp/g**2
                 vmax = np.maximum(np.linalg.norm(v/g-half*dv, axis=1), np.linalg.norm(v/g+half*dv, axis=1)) + .5*half**2*second_bound
                 amax = np.linalg.norm(acc/g**2-v*gp/g**3, axis=1)+half*acceleration_slope
-                upper.append(np.r_[np.max(b1[i]/gmin), vmax, amax[:2]])
+                upper.append(np.r_[b1[i]/gmin, vmax, amax[:2]])
             proofs.append(upper)
         evidence = np.max(proofs, axis=0)
-        return self.factor(evidence[:, 0], evidence[:, 1:4], evidence[:, 4:]), observed, evidence
+        return self.factor(evidence[:, :6], evidence[:, 6:9], evidence[:, 9:]), observed, evidence
 
     def parameter_at(self, fraction: float) -> float:
         if not 0 <= fraction <= 1:

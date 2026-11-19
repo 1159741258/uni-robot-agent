@@ -36,6 +36,11 @@ class JointTrajectory:
             lengths = np.max(np.abs(np.diff(values, axis=0)), axis=(1, 2))
         self.knots = np.r_[0., np.cumsum(lengths) / sum(lengths)]
         self.curve = PchipInterpolator(self.knots, values, axis=0)
+        arms = geometry.installation.calibration.arms
+        self.joint_speed_limits = np.array([
+            getattr(arms[name], "joint_speed_limits_rad_s", None) or [arms[name].motion_limits.joint_speed_rad_s] * 6
+            for name in self.names
+        ])
         self._timing = None
         self.timing = {"method": "serial_bound"}
         if fk_timing:
@@ -67,7 +72,7 @@ class JointTrajectory:
             # Serial-chain bounds are |p_dot| <= R*sum(|q_dot|) and
             # |p_ddot| <= R*(sum(|q_ddot|) + sum(|q_dot|)**2).
             self.duration = max(self.duration,
-                float(velocity.max()) / limits.joint_speed_rad_s,
+                float((velocity / self.joint_speed_limits[index]).max()),
                 float(angular_speed.max()) / limits.eef_rotation_speed_rad_s,
                 float(radius * angular_speed.max()) / limits.eef_speed_m_s,
                 period * float(velocity.max()) / limits.joint_step_rad,
