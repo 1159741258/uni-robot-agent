@@ -27,6 +27,10 @@ SO_RXQ_OVFL = getattr(socket, "SO_RXQ_OVFL", 40)
 TIMESPEC = struct.Struct("=qq")
 # Release the receive lock regularly even if the CAN producer never falls idle.
 RECEIVE_BATCH_SIZE = 32
+# Low-speed motor status arrives every 50 ms, unlike the 5 ms pose stream.
+# Two status periods bound fault detection without expiring a healthy frame
+# at the same instant its successor is due. Pose age/skew stay installation-bound.
+MOTOR_FEEDBACK_MAX_AGE_S = .1
 
 
 def kernel_received_at(ancillary: list[tuple[int, int, bytes]], realtime_ns: int,
@@ -113,7 +117,8 @@ class PassiveCan:
         if identifier != 0x2A7 or length != 8:
             return
         report = self.window.report(now=mono / 1e9, elapsed=1,
-            max_age=self.max_age_s, max_skew=self.max_skew_s)
+            max_age=self.max_age_s, max_skew=self.max_skew_s,
+            motor_max_age=MOTOR_FEEDBACK_MAX_AGE_S)
         if not report["feedback_complete_and_recent"]:
             return
         self.receive_error = None
@@ -154,7 +159,8 @@ class PassiveCan:
             if self.receive_error or not caught_up:
                 raise FeedbackUnavailable(self.receive_error or "CAN receive backlog pending")
             report = self.window.report(now=time.monotonic(), elapsed=1,
-                max_age=self.max_age_s, max_skew=self.max_skew_s)
+                max_age=self.max_age_s, max_skew=self.max_skew_s,
+                motor_max_age=MOTOR_FEEDBACK_MAX_AGE_S)
             if not report["feedback_complete_and_recent"] or len(self.history) < 2:
                 raise FeedbackUnavailable("CAN feedback is incomplete, stale or incoherent: "
                     f"missing={report.get('missing_ids')}, stale={report.get('stale_ids')}, "
@@ -177,7 +183,9 @@ class PassiveCan:
                     **control,
                     "joint_driver_status": report["joint_driver_status"],
                     "joint_driver_status_error": report["joint_driver_status_error"],
+                    "motor_feedback_max_age_s": report["max_motor_receive_age_s"],
                     "motors_enabled": report["motors_enabled"],
+                    "motor_fault": report["motor_fault"],
                     "fault": (control["controller_fault"] or report["motor_fault"] is not False)}
 
     def close(self):

@@ -208,12 +208,22 @@ and clears no existing quarantine. Other processes may still control the bus.
 
 Native arm feedback requires fresh low-speed status from all six motors
 (`0x261` through `0x266`), in addition to the coherent pose/controller frames.
-Motor status uses kernel receive timestamps and the configured feedback age bound
-independently of pose fragment skew. These slower frames never change joint history
+Motor status uses kernel receive timestamps and a separate 100 ms age bound
+(two periods of the 20 Hz low-speed status stream). Previously it inherited
+`feedback_max_age_s`: a 50 ms pose bound could reject healthy motor frames at
+their normal update boundary. Existing installations now use 100 ms for motor
+status without configuration edits; pose/controller age and skew retain the
+configured `feedback_max_age_s` and `feedback_max_skew_s`. A newly received fault
+or disabled status takes effect immediately; the age bound is not a fault debounce.
+Native state exposes this bound as `diagnostics.motor_feedback_max_age_s`.
+The standalone probe keeps its explicit `--max-age` bound for both streams.
+These slower frames never change joint history
 sampling or its timestamps. Existing bounded CAN draining and backlog checks remain.
 A coherent pose can still be read for diagnostics when motor status is missing
-or stale. In that case motor enable is unknown, the diagnostic error is retained,
-and the aggregate reading is faulted; motion and position holding remain blocked.
+or stale. In that case motor enable is unknown unless fresh frames already show
+a disabled motor; fresh fault flags also remain effective. The diagnostic error
+is retained and the aggregate reading is faulted; motion and position holding
+remain blocked.
 A normal aggregate arm status cannot override a motor overtemperature,
 overcurrent, collision, stall, voltage or driver-error flag. Motion, measured
 position holding, native speed configuration and control
@@ -228,7 +238,18 @@ latch: `resume_control` may reopen an evidenced tracking hold only while motor
 health remains valid. Later healthy feedback cannot clear a health latch; after
 physical inspection, restart the Body deliberately. Startup waits within the
 existing admission deadline for initial motor frames before constructing writers;
-this wait sends no targets and does not clear observed faults. In-flight failures
+this wait sends no targets and does not clear observed faults. Before dispatch,
+missing or expired motor frames may also be replaced during the existing bounded
+preflight wait (at most 100 ms). Every accepted frame must still satisfy the
+applicable receive-age bound. Expiry rejects that operation as `observation_stale`
+with no execution, without creating a motor-fault latch or replaying the operation.
+Fresh observed faults or disabled motors latch immediately even if another motor's
+feedback is unavailable. Readiness checks use this same bounded preflight admission
+and format the validated sample without a second feedback read. An expired sample
+temporarily reports not-ready; it does not create a permanent health latch merely
+because a workbench or environment startup queried readiness.
+During execution and control recovery, unknown motor
+health retains the existing stop and operator-recovery behavior. In-flight failures
 retain the existing group stop and unknown-outcome handling. The native writer never enables motors,
 clears faults or replays a command on reconnect. This does not disable automatic
 behavior in an unrelated ROS controller sharing the hardware; such a controller

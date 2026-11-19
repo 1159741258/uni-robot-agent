@@ -92,7 +92,9 @@ class FeedbackWindow:
         self.latest[identifier] = (received_at, payload)
         self.counts[identifier] += 1
 
-    def report(self, *, now: float, elapsed: float, max_age: float, max_skew: float) -> dict[str, Any]:
+    def report(self, *, now: float, elapsed: float, max_age: float, max_skew: float,
+               motor_max_age: float | None = None) -> dict[str, Any]:
+        motor_max_age = max_age if motor_max_age is None else motor_max_age
         missing = [identifier for identifier in FEEDBACK_IDS if identifier not in self.latest]
         ages = {identifier: max(0.0, now - stamp) for identifier, (stamp, _) in self.latest.items()}
         stale = [identifier for identifier in FEEDBACK_IDS if identifier in ages and ages[identifier] > max_age]
@@ -101,12 +103,21 @@ class FeedbackWindow:
         recent = not missing and not stale and skew is not None and skew <= max_skew
         motor_error = None
         try:
-            motors = joint_driver_status(self.latest, now=now, max_age_s=max_age)
+            motors = joint_driver_status(self.latest, now=now, max_age_s=motor_max_age)
         except FeedbackUnavailable as error:
             motors, motor_error = None, str(error)
         control = controller_status(self.latest[0x2A1][1]) if recent else None
         enabled = all(row["enabled"] for row in motors) if motors is not None else None
         fault = any(row["status_code"] & 0xBF for row in motors) if motors is not None else None
+        # Incomplete feedback is unknown, but a fresh observed fault or disabled
+        # motor must not disappear merely because another motor frame is missing.
+        if motors is None:
+            codes = [payload[5] for identifier, (stamp, payload) in self.latest.items()
+                     if identifier in JOINT_DRIVER_IDS and now - stamp <= motor_max_age]
+            if any(code & 0xBF for code in codes):
+                fault = True
+            if any(not code & 0x40 for code in codes):
+                enabled = False
         health_ok = bool(recent and motors is not None and enabled and not fault
                          and not control["controller_fault"] and control["can_control"] and control["joint_mode"])
         return {
@@ -126,6 +137,7 @@ class FeedbackWindow:
             "controller_status": control,
             "feedback_health_ok": health_ok,
             "max_receive_age_s": max_age,
+            "max_motor_receive_age_s": motor_max_age,
             "max_receive_skew_s": max_skew,
             "receive_skew_s": skew,
             "missing_ids": [hex(identifier) for identifier in missing],

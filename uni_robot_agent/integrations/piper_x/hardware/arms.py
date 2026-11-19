@@ -77,7 +77,7 @@ class ArmBody:
                     deadline = time.monotonic() + self.robot.action_timeout_s
                     while True:
                         try:
-                            self._require_feedback(name, initializing=True)
+                            self._require_feedback(name, wait_for_feedback=True)
                             break
                         except RuntimeError:
                             if time.monotonic() >= deadline:
@@ -155,7 +155,9 @@ class ArmBody:
 
     def read(self, device_id, include=None):
         name = self._by_device[device_id]
-        data = self._readers[name].read()
+        return self._state_from_feedback(name, self._readers[name].read())
+
+    def _state_from_feedback(self, name, data):
         c = self.installation.calibration.arms[name]
         width = data["agx_gripper"].get("width_m")
         if width is None or not c.gripper_closed_m - .001 <= width <= c.gripper_open_m + .001:
@@ -174,19 +176,21 @@ class ArmBody:
                 "freshness": "fresh", "age_s": data["age_s"], "moving": data["moving"], "timing": data["timing"],
                 "diagnostics": {"joint_driver_status": data.get("joint_driver_status"),
                     "joint_driver_status_error": data.get("joint_driver_status_error"),
+                    "motor_feedback_max_age_s": data.get("motor_feedback_max_age_s"),
                     "motors_enabled": data.get("motors_enabled"), "controller_fault": data.get("controller_fault")},
                 "fault": data["fault"], "data_origin": self.data_origin}
 
-    def _require_feedback(self, name, *, initializing: bool = False):
+    def _require_feedback(self, name, *, wait_for_feedback: bool = False):
         # A tracking hold may resume by receipt; a health fault never may.
         if self._health_blocked.is_set():
             raise DeviceError(ErrorCode.PRECONDITION_FAILED, "Motor health admission remains blocked for operator recovery")
         data = self._readers[name].read()
-        # Initial subscription needs time to collect slower motor frames. This
-        # bounded startup wait grants no write permission and never clears a fault.
-        if (initializing and data.get("motors_enabled") is None
+        # Startup and preflight may wait for new motor frames without writing.
+        # Runtime/hold/recovery checks never use this exception to admission.
+        if (wait_for_feedback and data.get("motors_enabled") is None
+                and data.get("motor_fault") is None
                 and data.get("controller_fault") is False and data["can_control"] and data["joint_mode"]):
-            raise FeedbackUnavailable(data.get("joint_driver_status_error") or "Waiting for initial motor feedback")
+            raise FeedbackUnavailable(data.get("joint_driver_status_error") or "Waiting for fresh motor feedback")
         if (data["fault"] or data.get("motors_enabled") is not True
                 or not data["can_control"] or not data["joint_mode"]):
             self._health_blocked.set()
@@ -201,11 +205,16 @@ class ArmBody:
 
     def check(self, device_id):
         try:
-            data = self.read(device_id)
+            if self.execute:
+                name = self._by_device[device_id]
+                # Readiness is pre-dispatch admission, not an executing motion.
+                # Validate and publish the same sample; a second read can expire.
+                feedback = self._preflight_feedback([name], lambda: None)[name]
+                data = self._state_from_feedback(name, feedback)
+            else:
+                data = self.read(device_id)
             if data["fault"]:
                 raise RuntimeError("Controller fault")
-            if self.execute:
-                self._require_feedback(self._by_device[device_id])
             blocked = self._blocked.is_set()
             return {"readiness": "unsatisfied" if blocked else "satisfied",
                 "checks": {"feedback": {"state": "pass"}, "controller": {"state": "pass"},
@@ -222,7 +231,7 @@ class ArmBody:
         while True:
             checkpoint()
             try:
-                return {name: self._require_feedback(name) for name in names}
+                return {name: self._require_feedback(name, wait_for_feedback=True) for name in names}
             except DeviceError as error:
                 error.stage = "preflight"
                 raise
