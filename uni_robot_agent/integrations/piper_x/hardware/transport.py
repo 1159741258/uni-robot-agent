@@ -16,10 +16,7 @@ import time
 
 import numpy as np
 
-from ..environment.inspect import (
-    ALL_FEEDBACK_IDS, CAN_FILTER, CAN_FRAME, FEEDBACK_IDS, STANDARD_DATA_MASK,
-    FeedbackUnavailable, FeedbackWindow,
-)
+from ..environment.inspect import CAN_FILTER, CAN_FRAME, FEEDBACK_IDS, STANDARD_DATA_MASK, FeedbackWindow
 from uni_robot_agent.integrations.piper_x.body.core.timing import host_clock_id
 
 SO_TIMESTAMPNS = getattr(socket, "SO_TIMESTAMPNS", 35)
@@ -27,10 +24,6 @@ SO_RXQ_OVFL = getattr(socket, "SO_RXQ_OVFL", 40)
 TIMESPEC = struct.Struct("=qq")
 # Release the receive lock regularly even if the CAN producer never falls idle.
 RECEIVE_BATCH_SIZE = 32
-# Low-speed motor status arrives every 50 ms, unlike the 5 ms pose stream.
-# Two status periods bound fault detection without expiring a healthy frame
-# at the same instant its successor is due. Pose age/skew stay installation-bound.
-MOTOR_FEEDBACK_MAX_AGE_S = .1
 
 
 def kernel_received_at(ancillary: list[tuple[int, int, bytes]], realtime_ns: int,
@@ -43,6 +36,10 @@ def kernel_received_at(ancillary: list[tuple[int, int, bytes]], realtime_ns: int
             if seconds >= 0 and 0 <= nanos < 1_000_000_000 and age >= -1_000_000:
                 return monotonic_ns - max(0, age)
     raise FeedbackUnavailable("Missing, invalid or future kernel CAN timestamp")
+
+
+class FeedbackUnavailable(RuntimeError):
+    """No coherent sample currently satisfies the configured receive bounds."""
 
 
 class PassiveCan:
@@ -60,7 +57,7 @@ class PassiveCan:
         self.bus = socket.socket(socket.PF_CAN, socket.SOCK_RAW, socket.CAN_RAW)
         try:
             self.bus.setsockopt(socket.SOL_CAN_RAW, socket.CAN_RAW_FILTER,
-                b"".join(CAN_FILTER.pack(i, STANDARD_DATA_MASK) for i in ALL_FEEDBACK_IDS))
+                b"".join(CAN_FILTER.pack(i, STANDARD_DATA_MASK) for i in FEEDBACK_IDS))
             self.bus.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 2 * 1024 * 1024)
             self.bus.setsockopt(socket.SOL_SOCKET, SO_TIMESTAMPNS, 1)
             self.bus.setsockopt(socket.SOL_SOCKET, SO_RXQ_OVFL, 1)
@@ -117,15 +114,13 @@ class PassiveCan:
         if identifier != 0x2A7 or length != 8:
             return
         report = self.window.report(now=mono / 1e9, elapsed=1,
-            max_age=self.max_age_s, max_skew=self.max_skew_s,
-            motor_max_age=MOTOR_FEEDBACK_MAX_AGE_S)
+            max_age=self.max_age_s, max_skew=self.max_skew_s)
         if not report["feedback_complete_and_recent"]:
             return
         self.receive_error = None
         # Timestamp the complete observation by its oldest fragment.
         # Queued pre-command fragments cannot acknowledge a new command.
-        # Slower motor status has its own age bound, never a pose timestamp.
-        received = round(min(self.window.latest[i][0] for i in FEEDBACK_IDS) * 1e9)
+        received = round(min(stamp for stamp, _ in self.window.latest.values()) * 1e9)
         source_wall = wall - (mono - received)
         self.history.append({"joint_position_rad": report["decoded_feedback"]["joints_rad"],
             "timing": {"clock_id": host_clock_id(), "source_clock": "unix_realtime",
@@ -159,8 +154,7 @@ class PassiveCan:
             if self.receive_error or not caught_up:
                 raise FeedbackUnavailable(self.receive_error or "CAN receive backlog pending")
             report = self.window.report(now=time.monotonic(), elapsed=1,
-                max_age=self.max_age_s, max_skew=self.max_skew_s,
-                motor_max_age=MOTOR_FEEDBACK_MAX_AGE_S)
+                max_age=self.max_age_s, max_skew=self.max_skew_s)
             if not report["feedback_complete_and_recent"] or len(self.history) < 2:
                 raise FeedbackUnavailable("CAN feedback is incomplete, stale or incoherent: "
                     f"missing={report.get('missing_ids')}, stale={report.get('stale_ids')}, "
@@ -172,7 +166,7 @@ class PassiveCan:
             age = (time.monotonic_ns() - int(history[-1]["timing"]["received_monotonic_ns"])) / 1e9
             if age > self.max_age_s:
                 raise FeedbackUnavailable("Joint feedback stopped")
-            control = report["controller_status"]
+            status = bytes.fromhex(d["arm_status_payload_hex"])
             measured_motion = np.ptp(np.array([h["joint_position_rad"] for h in recent]), axis=0).max() > .001
             return {**d, "timing": history[-1]["timing"], "joint_history": history, "age_s": age,
                     "timestamp_source": "kernel_rx_realtime_to_monotonic",
@@ -180,13 +174,10 @@ class PassiveCan:
                     # Target arrival is a controller diagnostic, not velocity.
                     # After manual recovery it may remain false while joints are still.
                     "moving": bool(measured_motion),
-                    **control,
-                    "joint_driver_status": report["joint_driver_status"],
-                    "joint_driver_status_error": report["joint_driver_status_error"],
-                    "motor_feedback_max_age_s": report["max_motor_receive_age_s"],
-                    "motors_enabled": report["motors_enabled"],
-                    "motor_fault": report["motor_fault"],
-                    "fault": (control["controller_fault"] or report["motor_fault"] is not False)}
+                    "controller_motion_status_code": status[4],
+                    "controller_target_reached": (status[4] == 0 if status[4] in (0, 1) else None),
+                    "fault": status[1] != 0 or status[6:8] != b"\x00\x00",
+                    "can_control": status[0] == 1, "joint_mode": status[2] == 1}
 
     def close(self):
         self.stop_event.set()
@@ -261,7 +252,7 @@ class SdkWriter:
         with self._write_lock:
             before = feedback()
             def stationary(data):
-                return (data["moving"] is False and not data["fault"] and data.get("motors_enabled") is True and data["can_control"]
+                return (data["moving"] is False and not data["fault"] and data["can_control"]
                         and data["joint_mode"] and data["controller_target_reached"] is True)
             if self._stopped.is_set() or not stationary(before):
                 raise RuntimeError("Native speed configuration requires an idle reached J target")
@@ -316,8 +307,7 @@ class SdkWriter:
         with self._write_lock:
             self._stopped.set()
             data = feedback()
-            if (data["fault"] or data.get("motors_enabled") is not True
-                    or not data["can_control"] or not data["joint_mode"]):
+            if data["fault"] or not data["can_control"] or not data["joint_mode"]:
                 raise RuntimeError("Position hold unavailable in the current controller state")
             q = np.asarray(data["joints_rad"], dtype=float)
             c = self.calibration
@@ -340,8 +330,7 @@ class SdkWriter:
         with self._write_lock:
             data = feedback()
             q = np.asarray(data["joints_rad"], dtype=float)
-            if (data["fault"] or data.get("motors_enabled") is not True
-                    or not data["can_control"] or not data["joint_mode"]
+            if (data["fault"] or not data["can_control"] or not data["joint_mode"]
                     or data["moving"] is not False or self.arm.has_comm_error()
                     or q.shape != (6,) or not np.isfinite(q).all()
                     or np.any(q < self.calibration.joint_lower) or np.any(q > self.calibration.joint_upper)):
