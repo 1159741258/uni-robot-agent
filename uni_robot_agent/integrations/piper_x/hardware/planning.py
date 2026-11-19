@@ -16,6 +16,7 @@ from scipy.optimize import least_squares
 from scipy.spatial.transform import Rotation
 
 from uni_robot_agent.services.environment.contracts import Contract, FiniteFloat
+from uni_robot_agent.integrations.piper_x.body.core.arm.contract import ENTRY_FEEDBACK_TOLERANCE_RAD
 from uni_robot_agent.integrations.piper_x.body.core.contract import DeviceError, ErrorCode
 from uni_robot_agent.integrations.piper_x.environment.kinematics import from_eef, distance
 from ..config import FileRef
@@ -24,8 +25,21 @@ from .path import ControlSitePath
 IK_REFINE_JOINT_RAD = .15
 MAX_REFINEMENT_DEPTH = 5
 MAX_PREFLIGHT_SAMPLES = 512
-ENTRY_FEEDBACK_TOLERANCE_RAD = .02
 ENTRY_COMMAND_MARGIN_RAD = .03
+
+
+def check_hold_reference(name, reference, measured, tolerance):
+    invalid = f"{name}: hold reference must contain one finite number per joint"
+    try:
+        reference = np.asarray(reference)
+    except (TypeError, ValueError) as error:
+        raise DeviceError(ErrorCode.INVALID_ARGUMENTS, invalid, stage="preflight") from error
+    if (reference.shape != np.shape(measured) or reference.dtype.kind not in "fiu"
+            or not np.isfinite(reference).all()):
+        raise DeviceError(ErrorCode.INVALID_ARGUMENTS, invalid, stage="preflight")
+    if not np.allclose(reference, measured, atol=tolerance, rtol=0):
+        raise DeviceError(ErrorCode.LIMIT_VIOLATION, f"{name}: held joints differ from measured state",
+                          stage="preflight")
 
 
 class Capsule(Contract):
@@ -486,9 +500,8 @@ class RobotGeometry:
         goals, site_paths, segments = {}, {}, 1
         for name, target in targets.items():
             if "hold_joints" in target:
-                tolerance = self.tracking_limits.hold_admission_joint_rad
-                if not np.allclose(target["hold_joints"], current[name], atol=tolerance, rtol=0):
-                    raise DeviceError(ErrorCode.LIMIT_VIOLATION, "Held joints differ from measured state")
+                check_hold_reference(name, target["hold_joints"], current[name],
+                                     self.tracking_limits.hold_admission_joint_rad)
                 goals[name] = starts[name]
             else:
                 goals[name] = from_eef(target["target_position_m"], target["target_rpy_rad"])

@@ -214,6 +214,9 @@ remain inside native limits. The receipt reports `joint_entry_recovery` and
 `requested_targets_reached: false`, requiring fresh observation and replanning.
 Larger excursions are rejected. Feedback is never clipped, and this is neither
 a zero reset nor an automatic action at startup. Collision mode remains unchanged.
+Single-arm requests may include a peer hold reference within this feedback
+envelope. Body matches the reference against fresh feedback before dispatching
+the entry endpoint, and leaves the grippers untouched during entry.
 Exact-bound feedback alone does not trigger entry. Applying the margin to all
 boundary joints on the recovering arm avoids a peer joint drifting outside
 while the original outlier recovers. The margin accommodates small measured

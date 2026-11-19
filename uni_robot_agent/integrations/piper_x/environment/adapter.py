@@ -306,6 +306,10 @@ class Adapter:
     def validate_commands(self, commands, mode):
         if not commands:
             raise RequestRejected("Empty command sequence")
+        # In a Piper-X whole path JointTarget is a measured hold reference.
+        # Body checks fresh feedback and chooses the legal entry endpoint itself.
+        hold_tolerance = (contract.ENTRY_FEEDBACK_TOLERANCE_RAD
+                          if self.config.motion_validation == "command_limits" else 0.)
         for command in commands:
             if not isinstance(command, PoseCommand) or set(command.arms) != set(self.config.arms):
                 raise RequestRejected(f"Commands must name every arm: {sorted(self.config.arms)}")
@@ -314,9 +318,12 @@ class Adapter:
             for name, target in command.arms.items():
                 if isinstance(target, JointTarget):
                     config = self.config.arms[name]
-                    if len(target.joints) != len(config.joint_names) or any(not lo <= q <= hi for q, lo, hi in
-                            zip(target.joints, config.joint_lower, config.joint_upper)):
-                        raise RequestRejected("Joint target outside commissioned limits")
+                    if len(target.joints) != len(config.joint_names):
+                        raise RequestRejected(f"{name}: hold reference must name every joint")
+                    for joint, q, lo, hi in zip(config.joint_names, target.joints, config.joint_lower, config.joint_upper):
+                        if not lo - hold_tolerance <= q <= hi + hold_tolerance:
+                            raise RequestRejected(
+                                f"{name} {joint}: hold reference {q:.5f} rad is outside the admitted feedback range")
 
 
     def _blocked_receipt(self, reason, message, *, execution_outcome, **evidence):
@@ -462,6 +469,7 @@ class Adapter:
             if rejected:
                 if not stationary:
                     raise RuntimeError("Preflight rejection group has no stationary feedback")
+            if rejected or diagnostics.get("prefix_reason") == "joint_entry_recovery":
                 self._measured_commands(state)
             accepted = diagnostics["reason"] == "completed" or (
                 diagnostics["reason"] == "reachable_prefix" and diagnostics.get("execution") == "wholepath")
@@ -526,6 +534,9 @@ class Adapter:
                 diagnostics["prefix_details"] = result.get("prefix_details")
                 diagnostics["message"] = ("Body executed the reachable part of this path. Inspect the measured "
                                           "pose and prefix reason, observe again and plan a new target.")
+                if diagnostics["prefix_reason"] == "joint_entry_recovery":
+                    diagnostics["message"] = ("Body returned the measured joints inside their limits. The requested "
+                                              "pose and gripper change are pending. Observe again and plan a new move.")
             return diagnostics
         return self._execute(action, {n: t.gripper for n, t in command.arms.items()})
 

@@ -41,6 +41,9 @@ REQUIRED_SIGNALS = ("joint_position_rad", "eef_position_m", "eef_rpy_rad", "grip
 GRIPPER_MEASURED = "gripper_opening_measured"
 REQUIRED_PROCEDURES = ("move_eef", "move_joints", "set_gripper")
 GROUP_PATH = "move_eef_group"
+# The native command-limits profile can recover this far outside a measured bound.
+# This applies to feedback and hold references only, never to a motion destination.
+ENTRY_FEEDBACK_TOLERANCE_RAD = .02
 
 
 def problems(device: dict[str, Any], *, require_motion: bool = True) -> list[str]:

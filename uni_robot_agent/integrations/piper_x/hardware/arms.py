@@ -20,7 +20,7 @@ from uni_robot_agent.integrations.piper_x.body.core.observations import Observat
 from uni_robot_agent.integrations.piper_x.body.core.resources import ResourceLocks
 from ..config import Installation
 from .identity import verify_can
-from .planning import RobotGeometry
+from .planning import RobotGeometry, check_hold_reference
 from .path import ControlSitePath, JointTrajectory
 from .operator_motion import REQUEST_MODELS, parse_request, procedure_params, prepare as prepare_operator_motion
 from .transport import PassiveCan, SdkWriter
@@ -408,9 +408,13 @@ class ArmBody:
                     # Entry is a separate acknowledged prefix. Keep the grippers
                     # unchanged and require a new observation before task motion.
                     for n, target in targets.items():
+                        if "hold_joints" in target:
+                            check_hold_reference(n, target["hold_joints"], measured[n],
+                                                 self.tracking_limits.hold_admission_joint_rad)
                         c = self.installation.calibration.arms[n]
                         target["gripper_opening"] = float(np.clip((before[n]["agx_gripper"]["width_m"] - c.gripper_closed_m) /
                             (c.gripper_open_m - c.gripper_closed_m), 0, 1))
+                        target["preserve_gripper"] = True
                     minimum_duration = .2
                 elif operator_motion:
                     path = self.geometry.plan_joints(measured, targets, checkpoint=checkpoint)
@@ -568,7 +572,8 @@ class ArmBody:
                         arrivals = {}
                         for n, data in actual.items():
                             stamp = int(data["timing"]["received_monotonic_ns"]) / 1e9
-                            require_open = targets[n]["gripper_opening"] == 1. and last_openings[n] == 1.
+                            require_open = (entry_recovery is None and targets[n]["gripper_opening"] == 1.
+                                            and last_openings[n] == 1.)
                             within, errors = self._arrival_error(n, data, last_target[n], held=operator_motion or "hold_joints" in targets[n],
                                 require_open=require_open,
                                 joint_tolerance=request.joint_tolerance_rad if request else None,
