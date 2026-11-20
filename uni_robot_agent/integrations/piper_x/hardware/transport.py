@@ -43,7 +43,7 @@ def kernel_received_at(ancillary: list[tuple[int, int, bytes]], realtime_ns: int
             age = realtime_ns - (seconds * 1_000_000_000 + nanos)
             if seconds >= 0 and 0 <= nanos < 1_000_000_000 and age >= -1_000_000:
                 return monotonic_ns - max(0, age)
-    raise FeedbackUnavailable("Missing, invalid or future kernel CAN timestamp")
+    raise FeedbackUnavailable("Missing, invalid or future kernel CAN timestamp", "feedback_timestamp_invalid")
 
 
 class PassiveCan:
@@ -56,6 +56,7 @@ class PassiveCan:
         self.history = deque(maxlen=512)
         self.stop_event = threading.Event()
         self.receive_error = None
+        self.receive_error_reason = None
         self.socket_drops = 0
         self.max_receive_delay_s = 0.
         self.bus = socket.socket(socket.PF_CAN, socket.SOCK_RAW, socket.CAN_RAW)
@@ -101,7 +102,7 @@ class PassiveCan:
         wall, mono = time.time_ns(), time.monotonic_ns()
         try:
             if len(frame) != CAN_FRAME.size or flags & (socket.MSG_TRUNC | socket.MSG_CTRUNC):
-                raise FeedbackUnavailable("Truncated CAN feedback or timestamp")
+                raise FeedbackUnavailable("Truncated CAN feedback or timestamp", "feedback_timestamp_invalid")
             if flags & socket.MSG_DONTROUTE:
                 return
             received = kernel_received_at(ancillary, wall, mono)
@@ -110,6 +111,7 @@ class PassiveCan:
                     self.socket_drops = max(self.socket_drops, struct.unpack("=I", data)[0])
         except FeedbackUnavailable as error:
             self.receive_error = str(error)
+            self.receive_error_reason = error.details['reason']
             self.window.latest.clear()
             return
         self.max_receive_delay_s = max(self.max_receive_delay_s, (mono - received) / 1e9)
@@ -123,6 +125,7 @@ class PassiveCan:
         if not report["feedback_complete_and_recent"]:
             return
         self.receive_error = None
+        self.receive_error_reason = None
         # Timestamp the complete observation by its oldest fragment.
         # Queued pre-command fragments cannot acknowledge a new command.
         # Slower motor status has its own age bound, never a pose timestamp.
@@ -158,21 +161,30 @@ class PassiveCan:
             except OSError as error:
                 raise FeedbackUnavailable(str(error)) from error
             if self.receive_error or not caught_up:
-                raise FeedbackUnavailable(self.receive_error or "CAN receive backlog pending")
+                raise FeedbackUnavailable(self.receive_error or "CAN receive backlog pending",
+                                          (self.receive_error_reason or "feedback_receive_error")
+                                          if self.receive_error else "feedback_backlog",
+                                          socket_drops=self.socket_drops, max_receive_delay_s=self.max_receive_delay_s)
             report = self.window.report(now=time.monotonic(), elapsed=1,
                 max_age=self.max_age_s, max_skew=self.max_skew_s,
                 motor_max_age=MOTOR_FEEDBACK_MAX_AGE_S)
             if not report["feedback_complete_and_recent"] or len(self.history) < 2:
+                missing, stale, skew = report["missing_ids"], report["stale_ids"], report["receive_skew_s"]
+                reason = ("feedback_missing" if missing else "feedback_stale" if stale else
+                          "feedback_skew" if skew is not None and skew > self.max_skew_s else "feedback_history_incomplete")
                 raise FeedbackUnavailable("CAN feedback is incomplete, stale or incoherent: "
-                    f"missing={report.get('missing_ids')}, stale={report.get('stale_ids')}, "
-                    f"skew_s={report.get('receive_skew_s')}, joint_samples={len(self.history)}")
+                    f"missing={missing}, stale={stale}, skew_s={skew}, joint_samples={len(self.history)}",
+                    reason, missing_ids=missing, stale_ids=stale, receive_skew_s=skew,
+                    receive_ages_s={key: frame["last_receive_age_s"] for key, frame in report["frames"].items()},
+                    joint_samples=len(self.history), socket_drops=self.socket_drops,
+                    max_receive_delay_s=self.max_receive_delay_s)
             d = report["decoded_feedback"]
             history = list(self.history)
             recent = [h for h in history if int(history[-1]["timing"]["received_monotonic_ns"])
                       - int(h["timing"]["received_monotonic_ns"]) <= 150_000_000]
             age = (time.monotonic_ns() - int(history[-1]["timing"]["received_monotonic_ns"])) / 1e9
             if age > self.max_age_s:
-                raise FeedbackUnavailable("Joint feedback stopped")
+                raise FeedbackUnavailable("Joint feedback stopped", "feedback_stale", joint_age_s=age)
             control = report["controller_status"]
             measured_motion = np.ptp(np.array([h["joint_position_rad"] for h in recent]), axis=0).max() > .001
             return {**d, "timing": history[-1]["timing"], "joint_history": history, "age_s": age,

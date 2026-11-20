@@ -422,6 +422,24 @@ class Adapter:
             return f"recovery_preflight_failed: {type(error).__name__}"
         return None
 
+    def _planning_error(self, operation):
+        error = {**(operation.get("error") or {})}
+        details = dict(error.get("details") or {})
+        alternative = details.get("orientation_alternative")
+        if alternative and alternative.get("status") == "verified_endpoint":
+            for name, config in self.config.arms.items():
+                if alternative["frame"] == f"{config.device_id}/base":
+                    flange = from_eef(alternative["flange_position_m"], alternative["flange_rpy_rad"])
+                    world = np.asarray(config.T_world_from_controller) @ flange @ np.asarray(config.T_native_from_grasp)
+                    alternative = {**alternative, "arm": name, "frame": "world",
+                                   "control_site": config.grasp_site, "pose": [*world[:3, 3].tolist(),
+                                       *Rotation.from_matrix(world[:3, :3]).as_euler("xyz").tolist()]}
+                    break
+            else:
+                alternative = {**alternative, "status": "unmapped_native_frame"}
+            details["orientation_alternative"] = alternative
+        return {**error, "details": details, "device_ids": operation.get("device_ids", [])}
+
     def _execute_body(self, action, grippers):
         try:
             self.control.begin_action()
@@ -438,7 +456,7 @@ class Adapter:
                 return self._interrupted_receipt(error)
             except PreflightBlocked as error:
                 rejected = error
-                planning_errors = [{"device_ids": op.get("device_ids", []), **(op.get("error") or {})}
+                planning_errors = [self._planning_error(op)
                                    for op in error.operations.values() if op["state"] == "failed"]
                 messages = [item.get("message", "Native preflight rejected the target") for item in planning_errors]
                 motor_block = any((item.get("details") or {}).get("reason") == "motor_health"
@@ -472,7 +490,7 @@ class Adapter:
             if rejected:
                 if not stationary:
                     raise RuntimeError("Preflight rejection group has no stationary feedback")
-            if rejected or diagnostics.get("prefix_reason") == "joint_entry_recovery":
+            if rejected or diagnostics.get("gripper_preserved") or diagnostics.get("prefix_reason") == "joint_entry_recovery":
                 self._measured_commands(state)
             accepted = diagnostics["reason"] == "completed" or (
                 diagnostics["reason"] == "reachable_prefix" and diagnostics.get("execution") == "wholepath")
@@ -534,9 +552,17 @@ class Adapter:
                            "hold_reports": result.get("hold_reports", {})}
             if prefix:
                 diagnostics["prefix_reason"] = result.get("prefix_reason")
-                diagnostics["prefix_details"] = result.get("prefix_details")
+                details = result.get("prefix_details")
+                if details and "planning_error" in details:
+                    details = {**details, "planning_error": self._planning_error({"error": details["planning_error"]})}
+                diagnostics["prefix_details"] = details
+                diagnostics["gripper_preserved"] = result.get("gripper_preserved", False)
                 diagnostics["message"] = ("Body executed the reachable part of this path. Inspect the measured "
                                           "pose and prefix reason, observe again and plan a new target.")
+                if diagnostics["prefix_reason"] == "ik_limit":
+                    diagnostics["message"] = ("Body reached the checked prefix before an IK limit and preserved the "
+                                              "grippers. Observe again and send a new target. If the task permits, "
+                                              "the suggested orientation is an endpoint candidate for a new command.")
                 if diagnostics["prefix_reason"] == "joint_entry_recovery":
                     diagnostics["message"] = ("Body returned the measured joints inside their limits. The requested "
                                               "pose and gripper change are pending. Observe again and plan a new move.")

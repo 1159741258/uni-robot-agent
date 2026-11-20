@@ -467,7 +467,8 @@ class MotionExecutor:
             "control_frames": {name: self.arms[name].control_frame for name in participants},
             "profile": request.profile,
             "arms": {name: {**tracker.feedback(), "target_gripper": tracker.gripper,
-                            "actual_gripper": state.arms[name].gripper, "gripper_command_submitted": steps > 0,
+                            "actual_gripper": state.arms[name].gripper,
+                            "gripper_command_submitted": steps > 0 and not receipt.diagnostics.get("gripper_preserved"),
                             **(_settled(openings[name]) if name in openings else
                                {"opening_reached": None, "opening_status":
                                 "not_requested" if targets[name].gripper is None else "unavailable"})}

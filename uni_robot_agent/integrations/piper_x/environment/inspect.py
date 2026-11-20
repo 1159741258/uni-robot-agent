@@ -37,6 +37,10 @@ PROTOCOL_REFERENCE = "pyAgxArm@e7aef17d54cac80cbaeb1b4110ab3d8f1337a95b"
 class FeedbackUnavailable(RuntimeError):
     """No coherent sample currently satisfies the configured receive bounds."""
 
+    def __init__(self, message, reason="feedback_unavailable", **details):
+        super().__init__(message)
+        self.details = {"reason": reason, **details}
+
 
 def joint_driver_status(frames: dict[int, tuple[float, bytes]], *, now: float,
                         max_age_s: float) -> list[dict]:

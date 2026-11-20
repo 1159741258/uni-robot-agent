@@ -232,7 +232,9 @@ class ArmBody:
                 "native_stop": {"blocked": blocked, "resume_available": self._resume_stop_id is not None and not self._controller_blocked.is_set(),
                                 "stop_id": (self._stop_receipt or {}).get("stop_id")}}
         except Exception as error:
-            return {"readiness": "unsatisfied", "checks": {"feedback": {"state": "fail", "error": str(error)}}}
+            evidence = (error.details or {}) if isinstance(error, DeviceError) else {}
+            return {"readiness": "unsatisfied", "checks": {"feedback": {
+                "state": "fail", "error": str(error), **evidence}}}
 
     def _preflight_feedback(self, names, checkpoint):
         """Wait briefly for coherent fresh feedback before any physical write."""
@@ -248,7 +250,7 @@ class ArmBody:
                 if time.monotonic() >= deadline:
                     raise DeviceError(ErrorCode.OBSERVATION_STALE,
                         "Fresh coherent feedback unavailable before dispatch: " + str(error),
-                        execution_outcome="none", stage="preflight") from error
+                        execution_outcome="none", stage="preflight", details=getattr(error, "details", {})) from error
                 time.sleep(.005)
 
     def _arrival_error(self, name, data, target_q, *, held, require_open=False,
@@ -390,7 +392,8 @@ class ArmBody:
                 if cancel.is_set() or self._blocked.is_set():
                     raise DeviceError(ErrorCode.PRECONDITION_FAILED, "Path cancelled before dispatch", stage="preflight")
                 if time.monotonic() >= planning_deadline:
-                    raise DeviceError(ErrorCode.LIMIT_VIOLATION, "Path planning time budget exceeded before dispatch", stage="preflight")
+                    raise DeviceError(ErrorCode.LIMIT_VIOLATION, "Path planning time budget exceeded before dispatch",
+                                      stage="preflight", details={"reason": "planning_timeout"})
 
             checkpoint()
             before = self._preflight_feedback(self.robot.arms, checkpoint)
@@ -434,6 +437,7 @@ class ArmBody:
                                and request.request_context is not None and request.request_context.profile_id == "uni-home")
             home_feedback = home_timing and is_home_target(measured, targets)
             entry_recovery = None
+            ik_prefix = {}
             try:
                 if not operator_motion and self.robot.motion_validation == "command_limits":
                     entry_recovery = self.geometry.entry_recovery(measured)
@@ -447,8 +451,6 @@ class ArmBody:
                         if "hold_joints" in target:
                             check_hold_reference(n, target["hold_joints"], measured[n],
                                                  self.tracking_limits.hold_admission_joint_rad)
-                        target["gripper_opening"] = gripper_start[n]
-                        target["preserve_gripper"] = True
                     minimum_duration = .2
                 elif home_timing:
                     path = self.geometry.plan_home(measured, targets, checkpoint=checkpoint)
@@ -456,7 +458,11 @@ class ArmBody:
                     path = self.geometry.plan_joints(measured, targets, checkpoint=checkpoint)
                 else:
                     path = self.geometry.plan(measured, targets, segment_m=params["segment_m"],
-                                              max_segments=params["max_segments"], checkpoint=checkpoint)
+                                              max_segments=params["max_segments"], prefix=ik_prefix, checkpoint=checkpoint)
+                if ik_prefix or entry_recovery is not None:
+                    for n, target in targets.items():
+                        target["gripper_opening"] = gripper_start[n]
+                        target["preserve_gripper"] = True
             except DeviceError as error:
                 if error.code == ErrorCode.LIMIT_VIOLATION and error.execution_outcome == "none":
                     error.stage = "preflight"
@@ -481,9 +487,11 @@ class ArmBody:
             truncated = False
             while trajectory.duration > execution_deadline - time.monotonic():
                 checkpoint()
-                if operator_motion or len(path) <= 2:
+                if operator_motion or ik_prefix or len(path) <= 2:
                     raise DeviceError(ErrorCode.LIMIT_VIOLATION,
-                        "No checked prefix fits the action duration before dispatch", stage="preflight")
+                        "No checked prefix fits the action duration before dispatch", stage="preflight",
+                        details={"reason": "trajectory_duration_budget", "planned_duration_s": trajectory.duration,
+                                 "available_duration_s": max(0., execution_deadline - time.monotonic())})
                 path = path[:max(2, (len(path) + 1) // 2)]
                 trajectory = JointTrajectory(path, self.geometry, minimum_duration, fk_timing=fk_timing, checkpoint=checkpoint)
                 truncated = True
@@ -508,7 +516,7 @@ class ArmBody:
                 completed_ticks = 0
                 residual_prefix = False
                 duration_prefix = False
-                prefix_details = None
+                prefix_details = ik_prefix or None
                 last_target = path[0]
                 command_trace = []
                 path_started_at = time.monotonic()
@@ -594,6 +602,7 @@ class ArmBody:
                         progress(tick / ticks)
                     windows = {n: ArrivalWindow(duration_s=self.tracking_limits.settle_duration_s,
                                                max_gap_s=self.tracking_limits.settle_max_gap_s) for n in measured}
+                    arrival_observations = {n: {} for n in measured}
                     arrival_deadline = min(deadline - self.robot.stop_timeout_s,
                                            time.monotonic() + self.tracking_limits.settle_timeout_s)
                     while time.monotonic() < arrival_deadline:
@@ -606,7 +615,7 @@ class ArmBody:
                         arrivals = {}
                         for n, data in actual.items():
                             stamp = int(data["timing"]["received_monotonic_ns"]) / 1e9
-                            require_open = (entry_recovery is None and targets[n]["gripper_opening"] == 1.
+                            require_open = (entry_recovery is None and not ik_prefix and targets[n]["gripper_opening"] == 1.
                                             and last_openings[n] == 1.)
                             within, errors = self._arrival_error(n, data, last_target[n], held=operator_motion or "hold_joints" in targets[n],
                                 require_open=require_open,
@@ -619,10 +628,22 @@ class ArmBody:
                                 c = self.installation.calibration.arms[n]
                                 within = within and bool(np.all(np.asarray(data["joints_rad"]) >= c.joint_lower)
                                                          and np.all(np.asarray(data["joints_rad"]) <= c.joint_upper))
-                            settled = windows[n].update(stamp, stamp >= final_sent_at and
+                            window = windows[n]
+                            new_sample = window.last_stamp is None or stamp > window.last_stamp
+                            if new_sample:
+                                reason = ("before_final_command" if stamp < final_sent_at else
+                                          "moving" if data["moving"] is not False else
+                                          "gripper_outside_tolerance" if errors.get("gripper_target_verified") is False else
+                                          "outside_arrival_tolerance" if not within else
+                                          "feedback_gap" if window.last_stamp is not None
+                                          and stamp - window.last_stamp > window.max_gap_s else "in_tolerance")
+                                observations = arrival_observations[n]
+                                observations[reason] = observations.get(reason, 0) + 1
+                            settled = window.update(stamp, stamp >= final_sent_at and
                                 data["moving"] is False and within)
                             arrivals[n] = {"verified": settled, **errors,
-                                "feedback_samples": windows[n].samples,
+                                "feedback_samples": window.samples, "sample_conditions": dict(arrival_observations[n]),
+                                "moving": data["moving"], "feedback_age_s": data.get("age_s"),
                                 "controller_target_reached": data.get("controller_target_reached")}
                         if all(row["verified"] for row in arrivals.values()):
                             for name, data in actual.items():
@@ -632,9 +653,10 @@ class ArmBody:
                                         "grasp_pose": (self._measured_flange(name, data) @ np.asarray(
                                             self.installation.calibration.arms[name].T_flange_from_grasp)).tolist(),
                                         "basis": "last_verified_active_arrival"}
-                            return {"requested_targets_reached": not (truncated or duration_prefix or travel_limited or residual_prefix or entry_recovery is not None), "robot_id": self.robot.robot_id,
+                            return {"requested_targets_reached": not (truncated or duration_prefix or travel_limited or residual_prefix or ik_prefix or entry_recovery is not None), "robot_id": self.robot.robot_id,
                                     "prefix_reason": "joint_entry_recovery" if entry_recovery is not None else "measured_start_step" if residual_prefix else
-                                        "action_duration" if truncated or duration_prefix else "travel_budget" if travel_limited else None,
+                                        "action_duration" if truncated or duration_prefix else "ik_limit" if ik_prefix else "travel_budget" if travel_limited else None,
+                                    "gripper_preserved": bool(ik_prefix or entry_recovery is not None),
                                     "prefix_details": prefix_details,
                                     "path_reference": "joint_space" if operator_motion else "registered_control_site",
                                     "motion_kind": procedure,

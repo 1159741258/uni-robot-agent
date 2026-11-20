@@ -7,6 +7,7 @@ from __future__ import annotations
 
 from itertools import combinations
 import math
+import time
 import xml.etree.ElementTree as ET
 from typing import Callable, Literal
 
@@ -27,6 +28,7 @@ from .path import ControlSitePath
 IK_REFINE_JOINT_RAD = .15
 MAX_REFINEMENT_DEPTH = 5
 MAX_PREFLIGHT_SAMPLES = 512
+MAX_IK_RETRIES = 12
 ENTRY_COMMAND_MARGIN_RAD = .03
 
 
@@ -359,21 +361,98 @@ class RobotGeometry:
             if segment_distance(a[2], a[3], b[2], b[3]) <= a[4] + b[4] + cal.collision_margin_m:
                 raise DeviceError(ErrorCode.LIMIT_VIOLATION, "Self or inter-arm collision clearance failed", stage="preflight")
 
-    def goal_check(self, name, target, seeds, *, checkpoint=None):
-        """Endpoint evidence for supplied local seeds; path admission stays separate."""
-        attempts = []
+    def _ik_seeds(self, name, reference, error):
+        """Try the failed candidate and small bounded moves away from its branch."""
+        cal = self.installation.calibration.arms[name]
+        candidate = np.asarray(error.details.get("candidate_joints_rad", reference))
+        yield "solver_candidate", candidate
+        active = [joint["joint_index"] for joint in error.details.get("active_joint_limits", [])]
+        _, jacobian = self.fk_jacobian(name, reference)
+        axes = dict.fromkeys([*active, *np.argsort(np.linalg.norm(jacobian, axis=0))])
+        for axis in axes:
+            for delta in (.05, -.05):
+                seed = reference.copy()
+                seed[axis] = np.clip(seed[axis] + delta, cal.joint_lower[axis], cal.joint_upper[axis])
+                yield f"joint_{axis + 1}_{delta:+g}", seed
+
+    def _ik_search(self, name, target, reference, failure, *, checkpoint=None, admit_attempt=None):
+        if checkpoint is not None:
+            checkpoint()
+        seen = {tuple(reference)}
+        for _, seed in self._ik_seeds(name, reference, failure):
+            key = tuple(seed)
+            if key in seen:
+                continue
+            if len(seen) == 4 or (admit_attempt is not None and not admit_attempt()):
+                break
+            seen.add(key)
+            try:
+                return self.ik(name, target, seed, checkpoint=checkpoint)
+            except DeviceError as error:
+                if (error.details or {}).get("reason") != "ik_no_verified_solution":
+                    raise
+        raise failure
+
+    def goal_check(self, name, target, seeds, *, checkpoint=None, extra_seeds=True):
+        """Diagnose an endpoint independently from admission of its path."""
+        seeds = list(seeds)
+        seen, attempts = set(), []
         for label, seed in seeds:
+            key = tuple(seed)
+            if key in seen:
+                continue
+            seen.add(key)
             try:
                 joints = self.ik(name, target, seed, checkpoint=checkpoint)
             except DeviceError as error:
                 if (error.details or {}).get("reason") != "ik_no_verified_solution":
                     raise
                 attempts.append({"seed": label, **error.details})
+                if extra_seeds and len(attempts) == 1:
+                    seeds.extend(list(self._ik_seeds(name, np.asarray(seed), error))[:4])
                 continue
             return {"status": "verified_endpoint", "seed": label, "joints_rad": joints.tolist(),
-                    "path_checked": False, "ik_branches": "supplied_local_seeds"}
+                    "path_checked": False, "ik_branches": "bounded_multistart_not_exhaustive"}
         return {"status": "no_verified_solution", "attempts": attempts,
-                "path_checked": False, "ik_branches": "supplied_local_seeds"}
+                "path_checked": False, "ik_branches": "bounded_multistart_not_exhaustive"}
+
+    def orientation_alternative(self, name, target, current, offset, *, checkpoint=None):
+        """Suggest an endpoint near the requested attitude at the same control point."""
+        if checkpoint is not None:
+            checkpoint()
+        offset = np.asarray(offset, dtype=float)
+        point = target[:3, 3] + target[:3, :3] @ offset
+        initial = self.fk(name, current[name])
+        toward = Rotation.from_matrix(initial[:3, :3] @ target[:3, :3].T).as_rotvec()
+        angle = np.linalg.norm(toward)
+        if angle > 0:
+            for change in (.04, .08, .16, .25):
+                if change > angle:
+                    break
+                trial = target.copy()
+                trial[:3, :3] = Rotation.from_rotvec(toward * (change / angle)).as_matrix() @ target[:3, :3]
+                trial[:3, 3] = point - trial[:3, :3] @ offset
+                endpoint = self.goal_check(name, trial, [("last_verified", current[name])],
+                                           checkpoint=checkpoint, extra_seeds=False)
+                if endpoint["status"] != "verified_endpoint":
+                    continue
+                joints = np.asarray(endpoint["joints_rad"])
+                try:
+                    self.check({**current, name: joints})
+                except DeviceError as error:
+                    if error.code != ErrorCode.LIMIT_VIOLATION:
+                        raise
+                    continue
+                actual = self.fk(name, joints)
+                position_error = float(np.linalg.norm(actual[:3, 3] + actual[:3, :3] @ offset - point))
+                if position_error <= .002:
+                    return {"status": "verified_endpoint", "frame": self.installation.robot.arms[name].device_id + "/base",
+                            "flange_position_m": actual[:3, 3].tolist(),
+                            "flange_rpy_rad": Rotation.from_matrix(actual[:3, :3]).as_euler("xyz").tolist(),
+                            "joints_rad": joints.tolist(), "control_site_position_error_m": position_error,
+                            "orientation_change_rad": distance(target, actual)[1],
+                            "path_checked": False, "requires_new_command": True}
+        return {"status": "no_verified_alternative"}
 
     def _within_command_step(self, start, end):
         for name in start:
@@ -533,7 +612,7 @@ class RobotGeometry:
         return [{name: q + (goals[name]-q)*fraction for name, q in current.items()}
                 for fraction in np.linspace(0., 1., count+1)]
 
-    def plan(self, measured, targets, *, segment_m, max_segments,
+    def plan(self, measured, targets, *, segment_m, max_segments, prefix=None,
              checkpoint: Callable[[], None] | None = None):
         """Check the complete joint path, including non-participating measured holds."""
         if measured.keys() != targets.keys():
@@ -557,10 +636,30 @@ class RobotGeometry:
             checkpoint()
         self.check(current)
         path = [current]
-        samples = 0
+        samples = retries = 0
+        verified_fraction = 0.
+
+        def admit_attempt():
+            nonlocal retries
+            if retries >= MAX_IK_RETRIES:
+                return False
+            retries += 1
+            return True
+
+        def solve_ik(name, target, reference):
+            try:
+                return self.ik(name, target, reference, checkpoint=checkpoint)
+            except DeviceError as failure:
+                if (failure.details or {}).get("reason") != "ik_no_verified_solution" or retries >= MAX_IK_RETRIES:
+                    raise
+                try:
+                    return self._ik_search(name, target, reference, failure, checkpoint=checkpoint,
+                                           admit_attempt=admit_attempt)
+                finally:
+                    failure.details["ik_retry_count"] = retries
 
         def solve_interval(previous_fraction, fraction, depth=0):
-            nonlocal current, samples
+            nonlocal current, samples, verified_fraction
             if checkpoint is not None:
                 checkpoint()
             samples += 1
@@ -570,7 +669,7 @@ class RobotGeometry:
             try:
                 for name in current:
                     if name in site_paths:
-                        next_q[name] = self.ik(name, site_paths[name].at(fraction), current[name], checkpoint=checkpoint)
+                        next_q[name] = solve_ik(name, site_paths[name].at(fraction), current[name])
                     else:
                         next_q[name] = current[name].copy()
             except DeviceError as error:
@@ -620,14 +719,39 @@ class RobotGeometry:
                 previous = row
             path.append(next_q)
             current = next_q
+            verified_fraction = fraction
 
         try:
             for index in range(1, segments + 1):
                 solve_interval((index - 1) / segments, index / segments)
         except DeviceError as error:
-            name = (error.details or {}).get("arm")
-            if name in site_paths:
-                error.details["goal_joint_check"] = self.goal_check(name, goals[name],
-                    [("last_verified", current[name]), ("measured_start", measured[name])], checkpoint=checkpoint)
-            raise
+            details = error.details or {}
+            name = details.get("arm")
+            if details.get("reason") != "ik_no_verified_solution" or name not in site_paths:
+                raise
+            # Only retain a prefix at a fully checked group waypoint. It must
+            # still pass trajectory timing, clearance and live dispatch checks.
+            can_prefix = (prefix is not None and verified_fraction > 0
+                          and any(np.max(np.abs(current[n] - measured[n])) > .001 for n in current))
+            diagnostic_deadline = time.monotonic() + .3
+
+            def diagnostic_checkpoint():
+                if checkpoint is not None:
+                    checkpoint()
+                if time.monotonic() >= diagnostic_deadline:
+                    raise TimeoutError("IK diagnostic budget exhausted")
+
+            try:
+                details["goal_joint_check"] = self.goal_check(name, goals[name],
+                    [("last_verified", current[name]), ("measured_start", measured[name])],
+                    checkpoint=diagnostic_checkpoint)
+                if details["goal_joint_check"]["status"] != "verified_endpoint":
+                    details["orientation_alternative"] = self.orientation_alternative(
+                        name, goals[name], current, targets[name].get("control_offset_m", [0., 0., 0.]),
+                        checkpoint=diagnostic_checkpoint)
+            except TimeoutError:
+                details["ik_diagnostics_timed_out"] = True
+            if not can_prefix:
+                raise
+            prefix.update(verified_fraction=verified_fraction, arm=name, planning_error=error.to_dict())
         return path
