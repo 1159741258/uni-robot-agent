@@ -16,7 +16,7 @@ from scipy.optimize import least_squares
 from scipy.spatial.transform import Rotation
 
 from uni_robot_agent.services.environment.contracts import Contract, FiniteFloat
-from uni_robot_agent.integrations.piper_x.body.core.arm.contract import ENTRY_FEEDBACK_TOLERANCE_RAD
+from uni_robot_agent.integrations.piper_x.body.core.arm.contract import ENTRY_FEEDBACK_TOLERANCES_RAD
 from uni_robot_agent.integrations.piper_x.body.core.contract import DeviceError, ErrorCode
 from uni_robot_agent.integrations.piper_x.environment.kinematics import from_eef, distance
 from ..config import FileRef
@@ -317,7 +317,7 @@ class RobotGeometry:
         for name, q in positions.items():
             c = cal.arms[name]
             q = np.asarray(q)
-            tolerance = ENTRY_FEEDBACK_TOLERANCE_RAD if measured and not self.collision_enabled else 0.
+            tolerance = ENTRY_FEEDBACK_TOLERANCES_RAD if measured and not self.collision_enabled else 0.
             if (q.shape != (6,) or not np.isfinite(q).all()
                     or np.any(q < np.asarray(c.joint_lower) - tolerance)
                     or np.any(q > np.asarray(c.joint_upper) + tolerance)):

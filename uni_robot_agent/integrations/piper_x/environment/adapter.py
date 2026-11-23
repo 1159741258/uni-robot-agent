@@ -308,8 +308,8 @@ class Adapter:
             raise RequestRejected("Empty command sequence")
         # In a Piper-X whole path JointTarget is a measured hold reference.
         # Body checks fresh feedback and chooses the legal entry endpoint itself.
-        hold_tolerance = (contract.ENTRY_FEEDBACK_TOLERANCE_RAD
-                          if self.config.motion_validation == "command_limits" else 0.)
+        hold_tolerances = (contract.ENTRY_FEEDBACK_TOLERANCES_RAD
+                           if self.config.motion_validation == "command_limits" else (0.,) * 6)
         for command in commands:
             if not isinstance(command, PoseCommand) or set(command.arms) != set(self.config.arms):
                 raise RequestRejected(f"Commands must name every arm: {sorted(self.config.arms)}")
@@ -320,8 +320,9 @@ class Adapter:
                     config = self.config.arms[name]
                     if len(target.joints) != len(config.joint_names):
                         raise RequestRejected(f"{name}: hold reference must name every joint")
-                    for joint, q, lo, hi in zip(config.joint_names, target.joints, config.joint_lower, config.joint_upper):
-                        if not lo - hold_tolerance <= q <= hi + hold_tolerance:
+                    for joint, q, lo, hi, tolerance in zip(
+                            config.joint_names, target.joints, config.joint_lower, config.joint_upper, hold_tolerances):
+                        if not lo - tolerance <= q <= hi + tolerance:
                             raise RequestRejected(
                                 f"{name} {joint}: hold reference {q:.5f} rad is outside the admitted feedback range")
 

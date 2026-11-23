@@ -205,8 +205,9 @@ and motion receipts identify the selected profile; they never claim collision
 clearance for `command_limits`. Commissioning checks remain explicit evidence
 or attributed skips, rather than being marked passed by this selection.
 
-In `command_limits`, stationary feedback at most 0.02 rad outside a native joint
-bound may trigger a separate entry prefix on the next requested operation. On
+In `command_limits`, stationary feedback near a native joint bound may trigger
+a separate entry prefix on the next requested operation. The feedback
+tolerance is 3 degrees for J2 and J3 and 0.02 rad for J1, J4, J5 and J6. On
 each arm with an outlying joint, all joints within 0.03 rad of a bound receive
 targets 0.03 rad inside that bound, subject to the same step/speed limits.
 Unaffected arms and gripper openings are retained. All transmitted destinations

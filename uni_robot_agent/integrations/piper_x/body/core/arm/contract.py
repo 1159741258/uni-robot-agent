@@ -44,6 +44,14 @@ GROUP_PATH = "move_eef_group"
 # The native command-limits profile can recover this far outside a measured bound.
 # This applies to feedback and hold references only, never to a motion destination.
 ENTRY_FEEDBACK_TOLERANCE_RAD = .02
+ENTRY_FEEDBACK_TOLERANCES_RAD = (
+    ENTRY_FEEDBACK_TOLERANCE_RAD,
+    math.radians(3),
+    math.radians(3),
+    ENTRY_FEEDBACK_TOLERANCE_RAD,
+    ENTRY_FEEDBACK_TOLERANCE_RAD,
+    ENTRY_FEEDBACK_TOLERANCE_RAD,
+)
 
 
 def problems(device: dict[str, Any], *, require_motion: bool = True) -> list[str]:

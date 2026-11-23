@@ -1,32 +1,60 @@
 """Regression for single-arm commands after near-bound Piper-X feedback."""
+from math import radians
 from types import SimpleNamespace
 
 import pytest
 
 from uni_robot_agent.integrations.piper_x.body.core.contract import DeviceError, ErrorCode
 from uni_robot_agent.integrations.piper_x.environment.adapter import Adapter
-from uni_robot_agent.integrations.piper_x.hardware.planning import check_hold_reference
+from uni_robot_agent.integrations.piper_x.hardware.planning import RobotGeometry, check_hold_reference
 from uni_robot_agent.services.environment.contracts import ArmCommand, JointTarget, PoseCommand, RequestRejected
 
 
-@pytest.mark.parametrize(("profile", "hold", "admitted"), [
-    ("command_limits", [.01, -.00080, .01127], True),
-    ("command_limits", [.00, .00375, .00855], True),
-    ("command_limits", [.01, .01, .021], False),
-    ("collision", [.01, -.00080, .01127], False),
+@pytest.mark.parametrize(("profile", "joint", "angle", "admitted"), [
+    ("command_limits", 1, -.02, True),
+    ("command_limits", 1, -.021, False),
+    ("command_limits", 2, -radians(3), True),
+    ("command_limits", 2, -radians(3.01), False),
+    ("command_limits", 3, radians(3), True),
+    ("command_limits", 3, radians(3.01), False),
+    ("command_limits", 4, -.021, False),
+    ("command_limits", 5, -.021, False),
+    ("command_limits", 6, -.021, False),
+    ("collision", 3, .01127, False),
 ])
-def test_single_arm_move_admits_only_the_native_hold_envelope(profile, hold, admitted):
+def test_single_arm_move_admits_only_the_native_hold_envelope(profile, joint, angle, admitted):
     adapter = Adapter.__new__(Adapter)
-    limits = SimpleNamespace(joint_names=["joint1", "joint2", "joint3"],
-                             joint_lower=[-2.61, 0., -2.96], joint_upper=[2.61, 3.14, 0.])
+    limits = SimpleNamespace(joint_names=[f"joint{i}" for i in range(1, 7)],
+                             joint_lower=[0., 0., -2.96, 0., 0., 0.], joint_upper=[1., 1., 0., 1., 1., 1.])
     adapter.config = SimpleNamespace(arms={"left": limits, "right": limits}, motion_validation=profile)
+    hold = [0.] * 6
+    hold[joint - 1] = angle
     target = ArmCommand(pose={"position": [.3, 0., .2], "quaternion": [0., 0., 0., 1.]}, gripper=.5)
     command = PoseCommand(arms={"left": target, "right": JointTarget(joints=hold, gripper=.5)})
     if admitted:
         adapter.validate_commands([command], "direct")
     else:
-        with pytest.raises(RequestRejected, match=r"right joint[23].*outside"):
+        with pytest.raises(RequestRejected, match=rf"right joint{joint}.*outside"):
             adapter.validate_commands([command], "direct")
+
+
+def test_body_expanded_tolerance_is_limited_to_measured_j2_j3_in_command_limits():
+    geometry = RobotGeometry.__new__(RobotGeometry)
+    bounds = SimpleNamespace(joint_lower=[0., 0., -2.96, 0., 0., 0.], joint_upper=[1., 1., 0., 1., 1., 1.])
+    geometry.installation = SimpleNamespace(calibration=SimpleNamespace(arms={"left": bounds}))
+    geometry.collision_enabled = False
+    position = [0., -radians(3), radians(3), 0., 0., 0.]
+    geometry.check({"left": position}, measured=True)
+    with pytest.raises(DeviceError, match="Joint range exceeded"):
+        geometry.check({"left": position})
+    for index, angle in [(0, -.021), (1, -radians(3.01)), (2, radians(3.01)), (3, -.021)]:
+        rejected = position.copy()
+        rejected[index] = angle
+        with pytest.raises(DeviceError, match="Joint range exceeded"):
+            geometry.check({"left": rejected}, measured=True)
+    geometry.collision_enabled = True
+    with pytest.raises(DeviceError, match="Joint range exceeded"):
+        geometry.check({"left": position}, measured=True)
 
 
 def test_body_rejects_a_hold_reference_that_does_not_match_feedback():
