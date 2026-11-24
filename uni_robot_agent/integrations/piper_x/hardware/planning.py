@@ -16,7 +16,9 @@ from scipy.optimize import least_squares
 from scipy.spatial.transform import Rotation
 
 from uni_robot_agent.services.environment.contracts import Contract, FiniteFloat
-from uni_robot_agent.integrations.piper_x.body.core.arm.contract import ENTRY_FEEDBACK_TOLERANCES_RAD
+from uni_robot_agent.integrations.piper_x.body.core.arm.contract import (
+    ENTRY_FEEDBACK_TOLERANCES_RAD, HOME_FEEDBACK_TOLERANCES_RAD,
+)
 from uni_robot_agent.integrations.piper_x.body.core.contract import DeviceError, ErrorCode
 from uni_robot_agent.integrations.piper_x.environment.kinematics import from_eef, distance
 from ..config import FileRef
@@ -477,6 +479,39 @@ class RobotGeometry:
         if not self._within_command_step(start, goal):
             raise DeviceError(ErrorCode.LIMIT_VIOLATION, "Joint entry exceeds command step limits", stage="preflight")
         return goal
+
+    def plan_home(self, measured: dict, targets: dict, *, checkpoint) -> list[dict]:
+        """Build the zero-target command curve from a verified measured connection."""
+        if self.collision_enabled:
+            return self.plan_joints(measured, targets, checkpoint=checkpoint)
+        checkpoint()
+        # Only the built-in, all-arm zero request can use this entry rule.
+        # Custom/partial targets and holds keep their original strict contract.
+        if measured.keys() != targets.keys() or any(
+            "target_joints_rad" not in t or np.shape(t["target_joints_rad"]) != (6,)
+            or not np.all(np.abs(t["target_joints_rad"]) <= 1e-9) for t in targets.values()
+        ):
+            return self.plan_joints(measured, targets, checkpoint=checkpoint)
+        actual = {name: np.asarray(q, dtype=float) for name, q in measured.items()}
+        start = {}
+        for name, q in actual.items():
+            if q.shape != (6,) or not np.isfinite(q).all():
+                raise DeviceError(ErrorCode.LIMIT_VIOLATION, f"{name}: invalid home feedback", stage="preflight")
+            arm = self.installation.calibration.arms[name]
+            for j, (value, low, high, tolerance) in enumerate(zip(
+                    q, arm.joint_lower, arm.joint_upper, HOME_FEEDBACK_TOLERANCES_RAD), 1):
+                if not low - tolerance <= value <= high + tolerance:
+                    raise DeviceError(ErrorCode.LIMIT_VIOLATION,
+                        f"{name} J{j} home feedback {math.degrees(value):.3f} deg outside "
+                        f"[{math.degrees(low - tolerance):.3f}, {math.degrees(high + tolerance):.3f}] deg",
+                        stage="preflight")
+            start[name] = np.clip(q, arm.joint_lower, arm.joint_upper)
+        # Feedback stays raw for tracking and for the live check before every
+        # dispatch. Only the command curve starts at the nearest legal value.
+        if any(not np.array_equal(start[n], actual[n]) for n in actual):
+            if not self.check_measured_segment(actual, start, checkpoint=checkpoint):
+                raise DeviceError(ErrorCode.LIMIT_VIOLATION, "Home entry exceeds command step limits", stage="preflight")
+        return self.plan_joints(start, targets, checkpoint=checkpoint)
 
     def plan_joints(self, measured: dict, targets: dict, *, checkpoint) -> list[dict]:
         """Preflight a coordinated joint-space path with measured peer holds."""

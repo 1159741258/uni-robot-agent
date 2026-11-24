@@ -52,6 +52,7 @@ ENTRY_FEEDBACK_TOLERANCES_RAD = (
     ENTRY_FEEDBACK_TOLERANCE_RAD,
     ENTRY_FEEDBACK_TOLERANCE_RAD,
 )
+HOME_FEEDBACK_TOLERANCES_RAD = (0., *ENTRY_FEEDBACK_TOLERANCES_RAD[1:3], 0., 0., 0.)
 
 
 def problems(device: dict[str, Any], *, require_motion: bool = True) -> list[str]:

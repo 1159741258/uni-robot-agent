@@ -23,7 +23,7 @@ from .identity import verify_can
 from .planning import RobotGeometry, check_hold_reference
 from .path import ControlSitePath, JointTrajectory
 from .operator_motion import REQUEST_MODELS, parse_request, procedure_params, prepare as prepare_operator_motion
-from .transport import PassiveCan, SdkWriter
+from .transport import FeedbackUnavailable, PassiveCan, SdkWriter
 from uni_robot_agent.integrations.piper_x.environment.kinematics import Kinematics, distance, from_eef
 
 
@@ -37,6 +37,7 @@ class ArmBody:
         self.execute = execute
         self._cleanup = ExitStack()
         self._blocked = threading.Event()
+        self._health_blocked = threading.Event()
         self._planning_lock = threading.Lock()
         self._dispatch_lock = threading.Lock()
         self._stop_lock = threading.Lock()
@@ -76,7 +77,7 @@ class ArmBody:
                     deadline = time.monotonic() + self.robot.action_timeout_s
                     while True:
                         try:
-                            self._require_feedback(name)
+                            self._require_feedback(name, wait_for_feedback=True)
                             break
                         except RuntimeError:
                             if time.monotonic() >= deadline:
@@ -173,12 +174,33 @@ class ArmBody:
                 "controller_motion_status_code": data.get("controller_motion_status_code"),
                 "controller_target_reached": data.get("controller_target_reached")},
                 "freshness": "fresh", "age_s": data["age_s"], "moving": data["moving"], "timing": data["timing"],
+                "diagnostics": {"joint_driver_status": data.get("joint_driver_status"),
+                    "joint_driver_status_error": data.get("joint_driver_status_error"),
+                    "motor_feedback_max_age_s": data.get("motor_feedback_max_age_s"),
+                    "motors_enabled": data.get("motors_enabled"), "controller_fault": data.get("controller_fault")},
                 "fault": data["fault"], "data_origin": self.data_origin}
 
-    def _require_feedback(self, name):
+    def _require_feedback(self, name, *, wait_for_feedback: bool = False):
+        # A tracking hold may resume by receipt; a health fault never may.
+        if self._health_blocked.is_set():
+            raise DeviceError(ErrorCode.PRECONDITION_FAILED, "Motor health admission remains blocked for operator recovery")
         data = self._readers[name].read()
-        if data["fault"] or not data["can_control"] or not data["joint_mode"]:
-            raise DeviceError(ErrorCode.PRECONDITION_FAILED, "Commission fault-free CAN joint mode externally; no automatic mode changes")
+        # Startup and preflight may wait for new motor frames without writing.
+        # Runtime/hold/recovery checks never use this exception to admission.
+        if (wait_for_feedback and data.get("motors_enabled") is None
+                and data.get("motor_fault") is None
+                and data.get("controller_fault") is False and data["can_control"] and data["joint_mode"]):
+            raise FeedbackUnavailable(data.get("joint_driver_status_error") or "Waiting for fresh motor feedback")
+        if (data["fault"] or data.get("motors_enabled") is not True
+                or not data["can_control"] or not data["joint_mode"]):
+            self._health_blocked.set()
+            self._blocked.set()
+            raise DeviceError(ErrorCode.PRECONDITION_FAILED,
+                "Fault-free enabled motors and CAN joint mode required; operator recovery required",
+                details={"arm": name, "fault": data["fault"], "motors_enabled": data.get("motors_enabled"),
+                    "joint_driver_status_error": data.get("joint_driver_status_error"),
+                    "joint_driver_status": data.get("joint_driver_status")},
+                recovery={"action": "Inspect hardware and restart the Body after operator recovery; never replay motion"})
         return data
 
     def check(self, device_id):
@@ -198,7 +220,7 @@ class ArmBody:
                 "checks": {"feedback": {"state": "pass"}, "controller": {"state": "pass"},
                            "native_admission": {"state": "fail" if blocked else "pass"}},
                 "motion_enabled": self.execute,
-                "native_stop": {"blocked": blocked, "resume_available": self._resume_stop_id is not None,
+                "native_stop": {"blocked": blocked, "resume_available": self._resume_stop_id is not None and not self._health_blocked.is_set(),
                                 "stop_id": (self._stop_receipt or {}).get("stop_id")}}
         except Exception as error:
             return {"readiness": "unsatisfied", "checks": {"feedback": {"state": "fail", "error": str(error)}}}
@@ -209,7 +231,7 @@ class ArmBody:
         while True:
             checkpoint()
             try:
-                return {name: self._require_feedback(name) for name in names}
+                return {name: self._require_feedback(name, wait_for_feedback=True) for name in names}
             except DeviceError as error:
                 error.stage = "preflight"
                 raise
@@ -397,6 +419,8 @@ class ArmBody:
                         target["target_position_m"] = goal[:3, 3].tolist()
                         target["target_rpy_rad"] = Rotation.from_matrix(goal[:3, :3]).as_euler("xyz").tolist()
                         travel_limited = True
+            home_timing = bool(procedure == "move_joints_group" and request is not None
+                               and request.request_context is not None and request.request_context.profile_id == "uni-home")
             entry_recovery = None
             try:
                 if not operator_motion and self.robot.motion_validation == "command_limits":
@@ -416,6 +440,8 @@ class ArmBody:
                             (c.gripper_open_m - c.gripper_closed_m), 0, 1))
                         target["preserve_gripper"] = True
                     minimum_duration = .2
+                elif home_timing:
+                    path = self.geometry.plan_home(measured, targets, checkpoint=checkpoint)
                 elif operator_motion:
                     path = self.geometry.plan_joints(measured, targets, checkpoint=checkpoint)
                 else:
@@ -435,8 +461,6 @@ class ArmBody:
             minimum_duration = max(minimum_duration, gripper_duration)
             # Each candidate curve derives its geometric limits independently.
             # Only caller/gripper duration requirements survive prefix selection.
-            home_timing = bool(procedure == "move_joints_group" and request is not None
-                               and request.request_context is not None and request.request_context.profile_id == "uni-home")
             # FK timing certifies the flange and the commissioned grasp site.
             registered_path = bool(cartesian_offsets) and all(
                 not offset.any() or np.array_equal(offset, np.asarray(
@@ -660,8 +684,8 @@ class ArmBody:
                     if data["moving"] is not False or stamp <= int(stop["held_at_monotonic_ns"]):
                         raise RuntimeError("Fresh stationary feedback after the group hold is required")
                     writer.resume(lambda name=name: self._require_feedback(name))
-                if cancel.is_set():
-                    raise RuntimeError("Control recovery cancelled")
+                if cancel.is_set() or self._health_blocked.is_set():
+                    raise RuntimeError("Control recovery cancelled or motor health admission blocked")
             except Exception as error:
                 for writer in self._writers.values():
                     writer.block()

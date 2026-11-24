@@ -178,18 +178,89 @@ SAM3 is unnecessary for this profile. See the [shared Clean contract](../../../d
 
 ## Motion, stopping and migration
 
-### Controller feedback and motion admission
+### Receive-only health diagnostics
 
-The receive-only CAN probe reports whether the pose and controller frames are
-complete, fresh and coherent. Its schema version is 1. Exit code 0 means
-coherent feedback was observed, 2 means the sample was incomplete or stale,
-and 1 indicates an invocation or transport error.
+The standard-library-only `environment/inspect.py` probe reads both coherent
+pose/controller fragments and all six low-speed motor status frames. It shares
+motor/controller decoding with the native transport, without importing or
+constructing a write-capable SDK. Motor frames have their own receive-age bound
+and do not affect pose skew/history sampling.
 
-Body requires fresh controller feedback, a fault-free controller and CAN joint
-mode before dispatch. It checks feedback again during motion, validates joint
-bounds before holding position and requires stillness before resuming control.
-Transient receive delays are retried within the bounded preflight window.
-In-flight failures retain group stop and unknown-outcome handling.
+The Python `inspect()` call retains its existing pose-only subscription unless
+`include_motor_status=True` is supplied. The CLI explicitly enables full motor
+sampling. A pose-only sample never yields a healthy motor verdict.
+
+Diagnostic schema 2 preserves `feedback_complete_and_recent` for pose fragments
+and adds `motor_feedback_complete_and_recent`, `joint_driver_status`, motor
+enable/fault state, `controller_status`, and `feedback_health_ok`. Missing or
+expired motor data produces unknown (`null`) motor health and a diagnostic error,
+not a fabricated healthy or disabled reading. Raw received frames are retained.
+
+Exit code 0 now requires coherent pose feedback, fresh status for every enabled,
+fault-free motor, and a fault-free controller in CAN joint mode. Incomplete or
+unhealthy feedback returns 2; invocation/transport failures return 1. Update
+consumers of schema 1 that previously used pose completeness as the exit check.
+`motion_validated`, hardware identity and firmware validation remain false:
+healthy receive-only feedback grants no motion authorization, proves no stop,
+and clears no existing quarantine. Other processes may still control the bus.
+
+### Native admission and stopping
+
+Native arm feedback requires fresh low-speed status from all six motors
+(`0x261` through `0x266`), in addition to the coherent pose/controller frames.
+Motor status uses kernel receive timestamps and a separate 100 ms age bound
+(two periods of the 20 Hz low-speed status stream). Previously it inherited
+`feedback_max_age_s`: a 50 ms pose bound could reject healthy motor frames at
+their normal update boundary. Existing installations now use 100 ms for motor
+status without configuration edits; pose/controller age and skew retain the
+configured `feedback_max_age_s` and `feedback_max_skew_s`. A newly received fault
+or disabled status takes effect immediately; the age bound is not a fault debounce.
+Native state exposes this bound as `diagnostics.motor_feedback_max_age_s`.
+The standalone probe keeps its explicit `--max-age` bound for both streams.
+These slower frames never change joint history
+sampling or its timestamps. Existing bounded CAN draining and backlog checks remain.
+A coherent pose can still be read for diagnostics when motor status is missing
+or stale. In that case motor enable is unknown unless fresh frames already show
+a disabled motor; fresh fault flags also remain effective. The diagnostic error
+is retained and the aggregate reading is faulted; motion and position holding
+remain blocked.
+A normal aggregate arm status cannot override a motor overtemperature,
+overcurrent, collision, stall, voltage or driver-error flag. Motion, measured
+position holding, native speed configuration and control
+resumption also require every motor's enable bit. Missing or expired
+motor status fails closed. Body state retains per-motor flags, temperatures
+and receive ages under `diagnostics.joint_driver_status`.
+
+An observed fault, disabled motor or invalid control mode at motion admission
+blocks the arm Body for operator recovery, including when found before the
+first command. This health latch is separate from the recoverable tracking-stop
+latch: `resume_control` may reopen an evidenced tracking hold only while motor
+health remains valid. Later healthy feedback cannot clear a health latch; after
+physical inspection, restart the Body deliberately. Startup waits within the
+existing admission deadline for initial motor frames before constructing writers;
+this wait sends no targets and does not clear observed faults. Before dispatch,
+missing or expired motor frames may also be replaced during the existing bounded
+preflight wait (at most 100 ms). Every accepted frame must still satisfy the
+applicable receive-age bound. Expiry rejects that operation as `observation_stale`
+with no execution, without creating a motor-fault latch or replaying the operation.
+Fresh observed faults or disabled motors latch immediately even if another motor's
+feedback is unavailable. Readiness checks use this same bounded preflight admission
+and format the validated sample without a second feedback read. An expired sample
+temporarily reports not-ready; it does not create a permanent health latch merely
+because a workbench or environment startup queried readiness.
+During execution and control recovery, unknown motor
+health retains the existing stop and operator-recovery behavior. In-flight failures
+retain the existing group stop and unknown-outcome handling. The native writer never enables motors,
+clears faults or replays a command on reconnect. This does not disable automatic
+behavior in an unrelated ROS controller sharing the hardware; such a controller
+must remain isolated until its own recovery behavior is corrected. These guards
+are CPU-validated and have not been commissioned on hardware.
+
+Integration-local CPU regression (no CAN, SDK or model access):
+
+```bash
+python -m pytest -q uni_robot_agent/integrations/piper_x/tests/test_motor_health.py
+```
 
 `robot.json.motion_validation` selects the native preflight contract. Its
 default, `collision`, preserves the commissioned swept-volume checks and
@@ -205,19 +276,21 @@ and motion receipts identify the selected profile; they never claim collision
 clearance for `command_limits`. Commissioning checks remain explicit evidence
 or attributed skips, rather than being marked passed by this selection.
 
-In `command_limits`, stationary feedback near a native joint bound may trigger
-a separate entry prefix on the next requested operation. The feedback
-tolerance is 3 degrees for J2 and J3 and 0.02 rad for J1, J4, J5 and J6. On
-each arm with an outlying joint, all joints within 0.03 rad of a bound receive
+In `command_limits`, stationary feedback outside a native joint bound by at most
+3° for J2/J3 or 0.02 rad for other joints may trigger a separate entry prefix
+on the next requested operation. On each arm with an outlying joint, all joints
+within 0.03 rad of a bound receive
 targets 0.03 rad inside that bound, subject to the same step/speed limits.
 Unaffected arms and gripper openings are retained. All transmitted destinations
 remain inside native limits. The receipt reports `joint_entry_recovery` and
 `requested_targets_reached: false`, requiring fresh observation and replanning.
-Larger excursions are rejected. Feedback is never clipped, and this is neither
-a zero reset nor an automatic action at startup. Collision mode remains unchanged.
-Single-arm requests may include a peer hold reference within this feedback
-envelope. Body matches the reference against fresh feedback before dispatching
-the entry endpoint, and leaves the grippers untouched during entry.
+Larger excursions are rejected. The entry prefix retains raw feedback and runs
+only on request. A peer hold reference may be inside the same feedback envelope
+and must match fresh measured joints before dispatch.
+The built-in all-arm zero return can start its command curve at the nearest legal
+joint position for J2/J3 within 3° of the bounds, after checking the measured
+connection. Control recovery uses the same J2/J3 allowance for its range check
+while still requiring fresh, stationary, healthy motor feedback.
 Exact-bound feedback alone does not trigger entry. Applying the margin to all
 boundary joints on the recovering arm avoids a peer joint drifting outside
 while the original outlier recovers. The margin accommodates small measured
