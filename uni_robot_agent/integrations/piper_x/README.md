@@ -244,7 +244,12 @@ wait (at most 100 ms), with the same receive-age limit. Expiry rejects the
 operation as `observation_stale` with no execution. Readiness uses the same
 preflight check and formats the validated sample.
 
-After dispatch, group-stop and outcome handling still apply. Healthy feedback
+After dispatch, group-stop and outcome handling still apply. As on ARX X5, a
+measured position hold gives the joint controller fresh measured angles. Piper-X
+enables the pinned SDK's joint limit clipping with the commissioned bounds.
+The stop receipt records both the raw `measured_joints_rad` and the limited
+`joint_target_rad`. Holding still requires healthy motors and CAN joint mode,
+and stop confirmation uses subsequent stationary feedback. Healthy feedback
 alone cannot reopen the stop latch. An explicit `resume_control` requires a
 matching recoverable tracking-stop receipt and fresh, stationary, healthy
 feedback. The native writer never enables motors, clears faults or replays a

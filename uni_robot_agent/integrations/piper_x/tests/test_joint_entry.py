@@ -131,3 +131,45 @@ def test_recovery_requires_healthy_motors_even_near_joint_bounds(overrun_deg, fa
             writer.resume(lambda: data)
     assert writer._stopped.is_set() is not admitted
     writer.arm.move_j.assert_not_called()
+
+
+@pytest.mark.parametrize(("measured", "limited"), [
+    ([0., .1, -.2, 0., 0., 0.], [0., .1, -.2, 0., 0., 0.]),
+    ([0., .03201, .01179843, .08582, 0., 0.], [0., .03201, 0., .08582, 0., 0.]),
+    ([0., -.01, -1.02, 0., 0., 0.], [0., 0., -1., 0., 0., 0.]),
+])
+def test_stop_uses_sdk_joint_limits_for_measured_hold(measured, limited):
+    writer = SdkWriter.__new__(SdkWriter)
+    writer._write_lock, writer._stopped = Lock(), Event()
+    writer.calibration = SimpleNamespace(
+        joint_lower=[-1., 0., -1., -1., -1., -1.], joint_upper=[1., 1., 0., 1., 1., 1.],
+    )
+    writer.arm = Mock()
+    writer.arm.has_comm_error.return_value = False
+    timing = {"received_monotonic_ns": "100"}
+    data = dict(joints_rad=measured, fault=False, motors_enabled=True,
+                can_control=True, joint_mode=True, timing=timing)
+
+    receipt = writer.stop(lambda: data)
+
+    writer.arm.move_j.assert_called_once_with(measured)
+    assert writer._stopped.is_set()
+    assert receipt["measured_joints_rad"] == measured
+    assert receipt["joint_target_rad"] == limited
+    assert receipt["hold_command_sent"] and receipt["feedback_timing"] == timing
+    assert receipt["physical_stop_guaranteed"] is False
+
+
+@pytest.mark.parametrize("measured", [[0.] * 5, [float("nan")] * 6])
+def test_stop_rejects_invalid_measured_joints_without_writing(measured):
+    writer = SdkWriter.__new__(SdkWriter)
+    writer._write_lock, writer._stopped = Lock(), Event()
+    writer.arm = Mock()
+    data = dict(joints_rad=measured, fault=False, motors_enabled=True,
+                can_control=True, joint_mode=True)
+
+    with pytest.raises(RuntimeError, match="six finite measured joints"):
+        writer.stop(lambda: data)
+
+    assert writer._stopped.is_set()
+    writer.arm.move_j.assert_not_called()

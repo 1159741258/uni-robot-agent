@@ -321,16 +321,18 @@ class SdkWriter:
             if (data["fault"] or data.get("motors_enabled") is not True
                     or not data["can_control"] or not data["joint_mode"]):
                 raise RuntimeError("Position hold unavailable in the current controller state")
-            q = np.asarray(data["joints_rad"], dtype=float)
+            measured = np.asarray(data["joints_rad"], dtype=float)
+            if measured.shape != (6,) or not np.isfinite(measured).all():
+                raise RuntimeError("Position hold requires six finite measured joints")
             c = self.calibration
-            if (q.shape != (6,) or not np.isfinite(q).all()
-                    or np.any(q < c.joint_lower) or np.any(q > c.joint_upper)):
-                raise RuntimeError("Measured hold joints exceed native limits; no clamping or mode change")
-            self.arm.move_j(q.tolist())
+            # move_j clamps the measured hold target to the commissioned SDK bounds.
+            target = np.clip(measured, c.joint_lower, c.joint_upper).tolist()
+            self.arm.move_j(measured.tolist())
             if self.arm.has_comm_error():
                 raise RuntimeError("Position-hold transmission outcome is unknown")
         return {"stop_requested": True, "hold_command_sent": True,
-                "joint_target_rad": q.tolist(), "feedback_timing": data["timing"],
+                "measured_joints_rad": measured.tolist(), "joint_target_rad": target,
+                "feedback_timing": data["timing"],
                 "mode": "measured_position_hold", "physical_stop_guaranteed": False}
 
     def block(self):
