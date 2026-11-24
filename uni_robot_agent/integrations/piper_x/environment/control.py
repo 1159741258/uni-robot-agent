@@ -119,7 +119,7 @@ STATIONARY_SAMPLES = 3
 class PreflightBlocked(RuntimeError):
     """All group members settled; at least one was rejected before execution."""
     def __init__(self, operations):
-        super().__init__("Body command limits rejected a waypoint before execution")
+        super().__init__("Body preflight rejected a waypoint before execution")
         self.operations = operations
 
 
@@ -364,10 +364,12 @@ class Control:
                 if op["state"] in TERMINAL:
                     error = op.get("error") or {}
                     succeeded = op["state"] == "succeeded" and op.get("execution_outcome") in {"completed", "succeeded"}
+                    motor_block = (error.get("code") == "precondition_failed" and
+                                   (error.get("details") or {}).get("reason") == "motor_health")
                     blocked = (op["state"] == "failed" and op.get("execution_outcome") == "none"
                                and error.get("execution_outcome") == "none"
                                and error.get("stage") == "preflight"
-                               and error.get("code") in {"limit_violation", "observation_stale"})
+                               and (motor_block or error.get("code") in {"limit_violation", "observation_stale"}))
                     if not succeeded and not blocked:
                         self.record("operation_interrupted", operation=op, operation_ids=list(operations))
                         raise OperationInterrupted(operations, op, settled)

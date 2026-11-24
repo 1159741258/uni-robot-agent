@@ -37,7 +37,7 @@ class ArmBody:
         self.execute = execute
         self._cleanup = ExitStack()
         self._blocked = threading.Event()
-        self._health_blocked = threading.Event()
+        self._controller_blocked = threading.Event()
         self._planning_lock = threading.Lock()
         self._dispatch_lock = threading.Lock()
         self._stop_lock = threading.Lock()
@@ -181,26 +181,31 @@ class ArmBody:
                 "fault": data["fault"], "data_origin": self.data_origin}
 
     def _require_feedback(self, name, *, wait_for_feedback: bool = False):
-        # A tracking hold may resume by receipt; a health fault never may.
-        if self._health_blocked.is_set():
-            raise DeviceError(ErrorCode.PRECONDITION_FAILED, "Motor health admission remains blocked for operator recovery")
+        if self._controller_blocked.is_set():
+            raise DeviceError(ErrorCode.PRECONDITION_FAILED, "Controller admission remains blocked for operator recovery")
         data = self._readers[name].read()
-        # Startup and preflight may wait for new motor frames without writing.
-        # Runtime/hold/recovery checks never use this exception to admission.
-        if (wait_for_feedback and data.get("motors_enabled") is None
-                and data.get("motor_fault") is None
-                and data.get("controller_fault") is False and data["can_control"] and data["joint_mode"]):
-            raise FeedbackUnavailable(data.get("joint_driver_status_error") or "Waiting for fresh motor feedback")
-        if (data["fault"] or data.get("motors_enabled") is not True
-                or not data["can_control"] or not data["joint_mode"]):
-            self._health_blocked.set()
+        if data["controller_fault"] or not data["can_control"] or not data["joint_mode"]:
+            self._controller_blocked.set()
             self._blocked.set()
             raise DeviceError(ErrorCode.PRECONDITION_FAILED,
-                "Fault-free enabled motors and CAN joint mode required; operator recovery required",
-                details={"arm": name, "fault": data["fault"], "motors_enabled": data.get("motors_enabled"),
-                    "joint_driver_status_error": data.get("joint_driver_status_error"),
-                    "joint_driver_status": data.get("joint_driver_status")},
+                "Fault-free controller and CAN joint mode required; operator recovery required",
+                details={"arm": name, "controller_fault": data["controller_fault"],
+                    "can_control": data["can_control"], "joint_mode": data["joint_mode"]},
                 recovery={"action": "Inspect hardware and restart the Body after operator recovery; never replay motion"})
+        if data["motors_enabled"] is None and data["motor_fault"] is None:
+            message = data["joint_driver_status_error"] or "Fresh motor feedback is unavailable"
+            if wait_for_feedback:
+                raise FeedbackUnavailable(message)
+            raise DeviceError(ErrorCode.OBSERVATION_STALE, message, details={"arm": name})
+        # A new request may recheck motor health. The motion stop latch and
+        # receipt still govern any action that was already dispatched.
+        if data["motor_fault"] is not False or data["motors_enabled"] is not True:
+            raise DeviceError(ErrorCode.PRECONDITION_FAILED,
+                "Live motor feedback reports a fault or disabled motor",
+                details={"reason": "motor_health", "arm": name, "fault": data["fault"],
+                    "motors_enabled": data["motors_enabled"],
+                    "joint_driver_status_error": data["joint_driver_status_error"],
+                    "joint_driver_status": data["joint_driver_status"]})
         return data
 
     def check(self, device_id):
@@ -220,7 +225,7 @@ class ArmBody:
                 "checks": {"feedback": {"state": "pass"}, "controller": {"state": "pass"},
                            "native_admission": {"state": "fail" if blocked else "pass"}},
                 "motion_enabled": self.execute,
-                "native_stop": {"blocked": blocked, "resume_available": self._resume_stop_id is not None and not self._health_blocked.is_set(),
+                "native_stop": {"blocked": blocked, "resume_available": self._resume_stop_id is not None and not self._controller_blocked.is_set(),
                                 "stop_id": (self._stop_receipt or {}).get("stop_id")}}
         except Exception as error:
             return {"readiness": "unsatisfied", "checks": {"feedback": {"state": "fail", "error": str(error)}}}
@@ -646,6 +651,8 @@ class ArmBody:
                         stage="tracking", details={"reason": "arrival_timeout", "arrival": arrivals})
                 except Exception as error:
                     if not submitted and isinstance(error, DeviceError):
+                        if error.stage is None and error.execution_outcome == "none":
+                            error.stage = "preflight"
                         raise
                     sends_known = all(item["send_outcome"] == "transport_returned" for item in command_trace)
                     recoverable = submitted and isinstance(error, DeviceError) and error.code == ErrorCode.TRACKING_ERROR and sends_known
@@ -684,8 +691,8 @@ class ArmBody:
                     if data["moving"] is not False or stamp <= int(stop["held_at_monotonic_ns"]):
                         raise RuntimeError("Fresh stationary feedback after the group hold is required")
                     writer.resume(lambda name=name: self._require_feedback(name))
-                if cancel.is_set() or self._health_blocked.is_set():
-                    raise RuntimeError("Control recovery cancelled or motor health admission blocked")
+                if cancel.is_set() or self._controller_blocked.is_set():
+                    raise RuntimeError("Control recovery cancelled or controller admission blocked")
             except Exception as error:
                 for writer in self._writers.values():
                     writer.block()

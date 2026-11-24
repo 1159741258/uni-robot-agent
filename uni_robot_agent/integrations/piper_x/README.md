@@ -231,29 +231,26 @@ resumption also require every motor's enable bit. Missing or expired
 motor status fails closed. Body state retains per-motor flags, temperatures
 and receive ages under `diagnostics.joint_driver_status`.
 
-An observed fault, disabled motor or invalid control mode at motion admission
-blocks the arm Body for operator recovery, including when found before the
-first command. This health latch is separate from the recoverable tracking-stop
-latch: `resume_control` may reopen an evidenced tracking hold only while motor
-health remains valid. Later healthy feedback cannot clear a health latch; after
-physical inspection, restart the Body deliberately. Startup waits within the
-existing admission deadline for initial motor frames before constructing writers;
-this wait sends no targets and does not clear observed faults. Before dispatch,
-missing or expired motor frames may also be replaced during the existing bounded
-preflight wait (at most 100 ms). Every accepted frame must still satisfy the
-applicable receive-age bound. Expiry rejects that operation as `observation_stale`
-with no execution, without creating a motor-fault latch or replaying the operation.
-Fresh observed faults or disabled motors latch immediately even if another motor's
-feedback is unavailable. Readiness checks use this same bounded preflight admission
-and format the validated sample without a second feedback read. An expired sample
-temporarily reports not-ready; it does not create a permanent health latch merely
-because a workbench or environment startup queried readiness.
-During execution and control recovery, unknown motor
-health retains the existing stop and operator-recovery behavior. In-flight failures
-retain the existing group stop and unknown-outcome handling. The native writer never enables motors,
-clears faults or replays a command on reconnect. This does not disable automatic
-behavior in an unrelated ROS controller sharing the hardware; such a controller
-must remain isolated until its own recovery behavior is corrected. These guards
+Like ARX X5, Piper-X denies motion on current per-motor evidence. A fresh fault
+or disabled motor rejects admission immediately, even if another motor's frame
+is unavailable. A verified no-execution preflight rejection reports the motor
+health issue without starting the group-stop workflow. A later explicit request
+can use fresh healthy frames without restarting Body after the earlier motor
+rejection. A controller fault or invalid CAN joint mode still latches for
+operator recovery.
+Startup may wait for initial motor frames before constructing writers. Before
+dispatch, missing or expired frames can be replaced during the bounded preflight
+wait (at most 100 ms), with the same receive-age limit. Expiry rejects the
+operation as `observation_stale` with no execution. Readiness uses the same
+preflight check and formats the validated sample.
+
+After dispatch, group-stop and outcome handling still apply. Healthy feedback
+alone cannot reopen the stop latch. An explicit `resume_control` requires a
+matching recoverable tracking-stop receipt and fresh, stationary, healthy
+feedback. The native writer never enables motors, clears faults or replays a
+command on reconnect. An unrelated ROS controller sharing the hardware can still
+act automatically and must remain isolated until its recovery behavior is
+corrected. These guards
 are CPU-validated and have not been commissioned on hardware.
 
 Integration-local CPU regression (no CAN, SDK or model access):

@@ -438,12 +438,14 @@ class Adapter:
                 return self._interrupted_receipt(error)
             except PreflightBlocked as error:
                 rejected = error
-                messages = [(op.get("error") or {}).get("message", "Native preflight rejected the target")
-                            for op in error.operations.values() if op["state"] == "failed"]
-                diagnostics = {"reason": "command_limit", "operations": error.operations,
-                    "message": "; ".join(messages),
-                    "planning_errors": [{"device_ids": op.get("device_ids", []), **(op.get("error") or {})}
-                                        for op in error.operations.values() if op["state"] == "failed"]}
+                planning_errors = [{"device_ids": op.get("device_ids", []), **(op.get("error") or {})}
+                                   for op in error.operations.values() if op["state"] == "failed"]
+                messages = [item.get("message", "Native preflight rejected the target") for item in planning_errors]
+                motor_block = any((item.get("details") or {}).get("reason") == "motor_health"
+                                  for item in planning_errors)
+                diagnostics = {"reason": "motor_health" if motor_block else "command_limit",
+                    "operations": error.operations, "message": "; ".join(messages),
+                    "planning_errors": planning_errors}
                 if all(op["state"] == "failed" for op in error.operations.values()):
                     self.steps -= 1  # Every member explicitly reports no execution.
                     executed = "none"

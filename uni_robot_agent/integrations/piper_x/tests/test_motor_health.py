@@ -7,11 +7,13 @@ import threading
 
 import pytest
 
-from uni_robot_agent.integrations.piper_x.body.core.contract import DeviceError
+from uni_robot_agent.integrations.piper_x.body.core.contract import DeviceError, ErrorCode
 from uni_robot_agent.integrations.piper_x.environment import inspect as probe
-from uni_robot_agent.integrations.piper_x.environment.control import Control, PreflightBlocked
+from uni_robot_agent.integrations.piper_x.environment.adapter import Adapter
+from uni_robot_agent.integrations.piper_x.environment.control import Control, OperationInterrupted, PreflightBlocked
 from uni_robot_agent.integrations.piper_x.hardware import arms, transport
 from uni_robot_agent.integrations.piper_x.hardware.arms import ArmBody
+from uni_robot_agent.services.environment.contracts import ArmState, EnvironmentState
 
 
 def motor(code=64):
@@ -43,7 +45,7 @@ def reader(monkeypatch):
 def body(feedback):
     obj = object.__new__(ArmBody)
     obj._blocked = threading.Event()
-    obj._health_blocked = threading.Event()
+    obj._controller_blocked = threading.Event()
     obj._readers = {"left": feedback}
     return obj
 
@@ -68,7 +70,7 @@ def test_native_motor_cadence_does_not_inherit_pose_age(monkeypatch, motor_age):
     assert result["motor_feedback_max_age_s"] == .1
     assert result["joint_driver_status"][0]["receive_age_s"] == pytest.approx(motor_age)
     assert result["timing"]["received_monotonic_ns"] == "100000000000"
-    assert not gate._health_blocked.is_set()
+    assert not gate._controller_blocked.is_set()
 
 
 def test_native_motor_status_still_expires_after_two_periods(monkeypatch):
@@ -78,8 +80,9 @@ def test_native_motor_status_still_expires_after_two_periods(monkeypatch):
     result = obj.read()
     assert result["motors_enabled"] is None and result["fault"] is True
     assert "0x266" in result["joint_driver_status_error"]
-    with pytest.raises(DeviceError, match="operator recovery"):
+    with pytest.raises(DeviceError, match="0x266") as caught:
         body(obj)._require_feedback("left")
+    assert caught.value.code == ErrorCode.OBSERVATION_STALE
 
 
 @pytest.mark.parametrize("problem", ["age", "skew"])
@@ -102,9 +105,9 @@ def test_fault_or_disabled_motor_remains_effective_with_missing_peer(monkeypatch
     del obj.window.latest[0x261]
     obj.window.latest[0x266] = (100.01 - motor_age, motor(code))
     gate = body(obj)
-    with pytest.raises(DeviceError, match="operator recovery"):
+    with pytest.raises(DeviceError, match="fault or disabled motor"):
         gate._require_feedback("left", wait_for_feedback=True)
-    assert gate._health_blocked.is_set()
+    assert not gate._controller_blocked.is_set() and not gate._blocked.is_set()
 
 
 def test_probe_explicit_age_bound_remains_independent_of_native_default(monkeypatch):
@@ -117,15 +120,30 @@ def test_probe_explicit_age_bound_remains_independent_of_native_default(monkeypa
 
 
 @pytest.mark.parametrize("bit", [0, 1, 2, 3, 4, 5, 7])
-def test_joint_fault_overrides_normal_controller_and_latches_admission(monkeypatch, bit):
+def test_motor_fault_blocks_current_request_and_rechecks_on_next_request(monkeypatch, bit):
     obj = reader(monkeypatch)
     obj.window.latest[0x265] = (100., motor(64 | (1 << bit)))
     state = obj.read()
     assert state["controller_fault"] is False and state["fault"] is True
     gate = body(obj)
-    with pytest.raises(DeviceError, match="operator recovery"):
+    with pytest.raises(DeviceError, match="fault or disabled motor") as caught:
         gate._require_feedback("left")
+    assert caught.value.code == ErrorCode.PRECONDITION_FAILED
+    assert not gate._controller_blocked.is_set() and not gate._blocked.is_set()
     obj.window.latest[0x265] = (100., motor())
+    assert gate._require_feedback("left")["motors_enabled"] is True
+
+
+@pytest.mark.parametrize("status", [(1, 1, 1), (0, 0, 1), (1, 0, 0)])
+def test_controller_fault_or_invalid_mode_still_requires_operator_recovery(monkeypatch, status):
+    obj = reader(monkeypatch)
+    gate = body(obj)
+    healthy = obj.window.latest[0x2A1]
+    obj.window.latest[0x2A1] = (100., bytes([*status, 0, 0, 0, 0, 0]))
+    with pytest.raises(DeviceError, match="operator recovery required"):
+        gate._require_feedback("left")
+    assert gate._controller_blocked.is_set() and gate._blocked.is_set()
+    obj.window.latest[0x2A1] = healthy
     with pytest.raises(DeviceError, match="remains blocked"):
         gate._require_feedback("left")
 
@@ -144,9 +162,10 @@ def test_unavailable_motor_health_keeps_pose_visible_and_blocks_motion(monkeypat
     assert state["motors_enabled"] is None and state["fault"] is True
     assert hex(identifier) in state["joint_driver_status_error"]
     gate = body(obj)
-    with pytest.raises(DeviceError, match="operator recovery"):
+    with pytest.raises(DeviceError, match=hex(identifier)) as caught:
         gate._require_feedback("left")
-    assert gate._blocked.is_set()
+    assert caught.value.code == ErrorCode.OBSERVATION_STALE
+    assert not gate._controller_blocked.is_set() and not gate._blocked.is_set()
 
 
 def test_disabled_motor_blocks_admission_and_writer_hold(monkeypatch):
@@ -206,7 +225,7 @@ def test_startup_waits_for_motor_subscription_without_latching(monkeypatch):
     gate = body(obj)
     with pytest.raises(probe.FeedbackUnavailable):
         gate._require_feedback("left", wait_for_feedback=True)
-    assert not gate._health_blocked.is_set() and not gate._blocked.is_set()
+    assert not gate._controller_blocked.is_set() and not gate._blocked.is_set()
     obj.window.latest[0x261] = (100., motor())
     assert gate._require_feedback("left", wait_for_feedback=True)["motors_enabled"] is True
 
@@ -215,11 +234,11 @@ def test_startup_does_not_wait_out_an_observed_fault(monkeypatch):
     obj = reader(monkeypatch)
     obj.window.latest[0x261] = (100., motor(65))
     gate = body(obj)
-    with pytest.raises(DeviceError):
+    with pytest.raises(DeviceError, match="fault or disabled motor"):
         gate._require_feedback("left", wait_for_feedback=True)
+    assert not gate._controller_blocked.is_set() and not gate._blocked.is_set()
     obj.window.latest[0x261] = (100., motor())
-    with pytest.raises(DeviceError, match="remains blocked"):
-        gate._require_feedback("left", wait_for_feedback=True)
+    assert gate._require_feedback("left", wait_for_feedback=True)["motors_enabled"] is True
 
 
 def recovering_body(monkeypatch):
@@ -249,7 +268,7 @@ def test_tracking_hold_resumes_with_healthy_motors_without_replay(monkeypatch):
 
 
 @pytest.mark.parametrize("problem", ["fault", "disabled", "missing", "stale"])
-def test_health_failure_cannot_resume_with_a_tracking_receipt(monkeypatch, problem):
+def test_tracking_resume_rechecks_motor_health_on_each_explicit_attempt(monkeypatch, problem):
     obj, gate, writer = recovering_body(monkeypatch)
     if problem == "missing":
         del obj.window.latest[0x261]
@@ -259,11 +278,17 @@ def test_health_failure_cannot_resume_with_a_tracking_receipt(monkeypatch, probl
     token = gate._resume_stop_id
     with pytest.raises(DeviceError):
         gate._resume_control(["L"], {"stop_id": token}, threading.Event())
-    obj.window.latest[0x261] = (100., motor())
-    with pytest.raises(DeviceError, match="remains blocked"):
-        gate._resume_control(["L"], {"stop_id": token}, threading.Event())
-    assert gate._health_blocked.is_set() and gate._blocked.is_set() and writer._stopped.is_set()
+    assert not gate._controller_blocked.is_set() and gate._blocked.is_set() and writer._stopped.is_set()
     assert writer.arm.mock_calls == []
+    obj.window.latest[0x261] = (100., motor())
+    assert gate._require_feedback("left")["motors_enabled"] is True
+    assert gate._blocked.is_set() and writer._stopped.is_set()
+    with pytest.raises(DeviceError, match="Tracking stop identity"):
+        gate._resume_control(["L"], {"stop_id": "different-stop"}, threading.Event())
+    result = gate._resume_control(["L"], {"stop_id": token}, threading.Event())
+    assert result["resumed"] and result["hardware_command_sent"] is False
+    assert not gate._blocked.is_set() and not writer._stopped.is_set()
+    assert writer.arm.mock_calls == [call.has_comm_error()]
 
 
 @pytest.mark.parametrize("enabled", [False, None])
@@ -338,7 +363,7 @@ def test_readiness_uses_one_feedback_snapshot(monkeypatch):
     obj.read = Mock(side_effect=[healthy, stale])
     assert gate.check("left-device")["readiness"] == "satisfied"
     assert obj.read.call_count == 1
-    assert not gate._health_blocked.is_set() and not gate._blocked.is_set()
+    assert not gate._controller_blocked.is_set() and not gate._blocked.is_set()
 
 
 def test_readiness_waits_for_initially_stale_motor_feedback(monkeypatch):
@@ -351,7 +376,7 @@ def test_readiness_waits_for_initially_stale_motor_feedback(monkeypatch):
         return original()
     obj.read = read
     assert gate.check("left-device")["readiness"] == "satisfied"
-    assert .02 <= clock[0] < .1 and not gate._health_blocked.is_set()
+    assert .02 <= clock[0] < .1 and not gate._controller_blocked.is_set()
 
 
 def test_readiness_expiry_is_temporary_not_a_health_latch(monkeypatch):
@@ -361,22 +386,22 @@ def test_readiness_expiry_is_temporary_not_a_health_latch(monkeypatch):
     assert report["readiness"] == "unsatisfied"
     assert "feedback unavailable before dispatch" in report["checks"]["feedback"]["error"]
     assert .1 <= clock[0] < .11
-    assert not gate._health_blocked.is_set() and not gate._blocked.is_set()
+    assert not gate._controller_blocked.is_set() and not gate._blocked.is_set()
     obj.window.latest[0x261] = (100., motor())
     assert gate.check("left-device")["readiness"] == "satisfied"
 
 
 @pytest.mark.parametrize("code", [0, 65, 66, 68, 72, 80, 96, 192])
 @pytest.mark.parametrize("incomplete", [False, True])
-def test_readiness_latches_observed_faults_and_never_clears_existing_latch(monkeypatch, code, incomplete):
+def test_readiness_rechecks_motor_status_after_rejecting_current_fault(monkeypatch, code, incomplete):
     obj, gate, clock = readiness_gate(monkeypatch)
     obj.window.latest[0x261] = (100., motor(code))
     if incomplete:
         del obj.window.latest[0x266]
     assert gate.check("left-device")["readiness"] == "unsatisfied"
-    assert gate._health_blocked.is_set() and gate._blocked.is_set() and clock[0] == 0
+    assert not gate._controller_blocked.is_set() and not gate._blocked.is_set() and clock[0] == 0
     obj.window.latest.update({i: (100., motor()) for i in probe.JOINT_DRIVER_IDS})
-    assert gate.check("left-device")["readiness"] == "unsatisfied"
+    assert gate.check("left-device")["readiness"] == "satisfied"
 
 
 @pytest.mark.parametrize("missing", [False, True])
@@ -393,10 +418,10 @@ def test_preflight_waits_for_new_motor_data_without_relaxing_age(monkeypatch, mi
     data = gate._preflight_feedback(["left"], checkpoint)
     assert len(attempts) > 1 and .02 <= clock[0] < .1
     assert data["left"]["motors_enabled"] is True and data["left"]["fault"] is False
-    assert not gate._health_blocked.is_set() and not gate._blocked.is_set()
+    assert not gate._controller_blocked.is_set() and not gate._blocked.is_set()
 
 
-def test_preflight_expiry_is_no_execution_and_does_not_latch_a_motor_fault(monkeypatch):
+def test_preflight_expiry_rejects_without_dispatch_or_latching(monkeypatch):
     obj, gate, clock = preflight_gate(monkeypatch)
     obj.window.latest[0x261] = (99., motor())
     with pytest.raises(DeviceError) as caught:
@@ -405,7 +430,7 @@ def test_preflight_expiry_is_no_execution_and_does_not_latch_a_motor_fault(monke
     assert str(error.code) == "observation_stale"
     assert error.stage == "preflight" and error.execution_outcome == "none"
     assert .1 <= clock[0] < .11
-    assert not gate._health_blocked.is_set() and not gate._blocked.is_set()
+    assert not gate._controller_blocked.is_set() and not gate._blocked.is_set()
     # A later explicit admission checks new data; the failed operation is not replayed.
     obj.window.latest[0x261] = (100., motor())
     assert gate._preflight_feedback(["left"], lambda: None)["left"]["motors_enabled"]
@@ -418,9 +443,10 @@ def test_preflight_never_waits_out_observed_motor_faults_or_disable(monkeypatch,
     obj.window.latest[0x261] = (100., motor(code))
     if incomplete:
         del obj.window.latest[0x266]
-    with pytest.raises(DeviceError, match="operator recovery"):
+    with pytest.raises(DeviceError, match="fault or disabled motor") as caught:
         gate._preflight_feedback(["left"], lambda: None)
-    assert clock[0] == 0 and gate._health_blocked.is_set() and gate._blocked.is_set()
+    assert caught.value.stage == "preflight" and caught.value.execution_outcome == "none"
+    assert clock[0] == 0 and not gate._controller_blocked.is_set() and not gate._blocked.is_set()
 
 
 def test_preflight_wait_remains_cancellable(monkeypatch):
@@ -431,24 +457,59 @@ def test_preflight_wait_remains_cancellable(monkeypatch):
             raise InterruptedError("cancelled")
     with pytest.raises(InterruptedError):
         gate._preflight_feedback(["left"], checkpoint)
-    assert clock[0] < .1 and not gate._health_blocked.is_set()
+    assert clock[0] < .1 and not gate._controller_blocked.is_set()
 
 
-def test_expired_admission_reaches_planner_as_preflight_rejection_without_dispatch(monkeypatch):
+@pytest.mark.parametrize("after_final_preflight", [False, True], ids=["initial-read", "before-first-write"])
+@pytest.mark.parametrize("motor_status", [None, 65, 0], ids=["missing", "fault", "disabled"])
+def test_motor_admission_reaches_planner_as_preflight_rejection_without_dispatch(
+        monkeypatch, motor_status, after_final_preflight):
     obj, gate, _ = preflight_gate(monkeypatch)
-    del obj.window.latest[0x261]
+
+    def fail_motor_feedback():
+        if motor_status is None:
+            del obj.window.latest[0x261]
+        else:
+            obj.window.latest[0x261] = (100., motor(motor_status))
+
     gate.execute = True
     gate.geometry = Mock()
     gate._writers = {"left": Mock()}
     gate._by_device = {"left-device": "left"}
     gate.robot.arms = {"left": SimpleNamespace(device_id="left-device")}
     gate._planning_lock = threading.Lock()
+    if after_final_preflight:
+        gate.robot.motion_validation = "collision"
+        gate.robot.control_frequency_hz = 20.
+        gate.robot.stop_timeout_s = .2
+        gate._dispatch_lock = threading.Lock()
+        gate.tracking_limits = SimpleNamespace(preflight_joint_rad=.1, settle_timeout_s=.3)
+        gate.installation = SimpleNamespace(calibration=SimpleNamespace(arms={"left": SimpleNamespace(
+            gripper_closed_m=0., gripper_open_m=.08,
+            motion_limits=SimpleNamespace(gripper_speed_fraction_s=1.),
+        )}))
+        gate._tracking_pose = Mock(return_value=[0.] * 6)
+        gate._hold_monitors = Mock(return_value={})
+        waypoint = {"left": [0.] * 6}
+        gate.geometry.plan.return_value = [waypoint, waypoint]
+        monkeypatch.setattr(arms, "JointTrajectory", Mock(return_value=SimpleNamespace(
+            duration=.2, at=lambda _: waypoint,
+        )))
+        # The measured-start check follows both admission reads but precedes the first write.
+        gate.geometry.check.side_effect = lambda *args, **kwargs: fail_motor_feedback()
+    else:
+        fail_motor_feedback()
+    gate._stop_all = Mock()
+
     with pytest.raises(DeviceError) as caught:
         gate.invoke(["left-device"], "move_eef_group", {
-            "max_duration_s": 5., "targets": {"left-device": {}}},
+            "max_duration_s": 5., "segment_m": .04, "max_segments": 1,
+            "targets": {"left-device": {"hold_joints": [0.] * 6, "gripper_opening": 0.}}},
             cancel=threading.Event(), progress=lambda _: None)
-    assert not gate.geometry.mock_calls and not gate._writers["left"].mock_calls
-    assert not gate._health_blocked.is_set() and not gate._blocked.is_set()
+    assert gate.geometry.check.called is after_final_preflight
+    assert caught.value.stage == "preflight" and caught.value.execution_outcome == "none"
+    assert not gate._writers["left"].mock_calls and not gate._stop_all.mock_calls
+    assert not gate._controller_blocked.is_set() and not gate._blocked.is_set()
     operation = {"operation_id": "op-preflight", "state": "failed",
         "execution_outcome": caught.value.execution_outcome, "error": caught.value.to_dict()}
     control = object.__new__(Control)
@@ -463,3 +524,28 @@ def test_expired_admission_reaches_planner_as_preflight_rejection_without_dispat
     assert rejected.value.operations == {"op-preflight": operation}
     # Receipt collection cannot invoke, replay or stop a non-executed command.
     assert [entry.args[0] for entry in control.client.call.call_args_list] == ["get_operation"]
+
+    adapter = Adapter.__new__(Adapter)
+    adapter.control, adapter.config = control, control.config
+    adapter.steps, adapter._commands = 0, {}
+    adapter._measured_commands = Mock()
+    adapter._fresh_state = Mock(return_value=EnvironmentState(
+        arms={"left": ArmState(control_pose={"position": [0., 0., 0.], "quaternion": [1., 0., 0., 0.]},
+                               gripper=0., gripper_command=0., metadata={"moving": False})},
+        state_version=0, native_steps=0,
+    ))
+    control.begin_action, control.end_action, control.stop = Mock(), Mock(), Mock()
+    receipt = adapter._execute_body(lambda: control.wait_operations(["op-preflight"]), {})
+    assert not receipt.accepted and receipt.execution_outcome == "none" and receipt.stop_confirmed
+    assert receipt.diagnostics["reason"] == ("command_limit" if motor_status is None else "motor_health")
+    assert adapter.steps == 0
+    control.stop.assert_not_called()
+
+    # A fault reported during execution or with an unverified outcome still
+    # goes through the group interruption path.
+    for error_fields in ({"stage": "execution"}, {"execution_outcome": "unknown"},
+                         {"code": "precondition_failed", "details": {}}):
+        error = {**operation["error"], **error_fields}
+        control.client.call.return_value = {**operation, "error": error}
+        with pytest.raises(OperationInterrupted):
+            control.wait_operations(["op-preflight"])
