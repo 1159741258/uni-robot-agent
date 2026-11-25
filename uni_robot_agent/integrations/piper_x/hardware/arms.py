@@ -157,12 +157,16 @@ class ArmBody:
         name = self._by_device[device_id]
         return self._state_from_feedback(name, self._readers[name].read())
 
-    def _state_from_feedback(self, name, data):
+    def _gripper_opening_from_feedback(self, name, data, *, stage=None):
         c = self.installation.calibration.arms[name]
         width = data["agx_gripper"].get("width_m")
         if width is None or not c.gripper_closed_m - .001 <= width <= c.gripper_open_m + .001:
-            raise DeviceError(ErrorCode.OBSERVATION_STALE, "Gripper mode or calibration mismatch")
-        opening = float(np.clip((width - c.gripper_closed_m) / (c.gripper_open_m - c.gripper_closed_m), 0, 1))
+            raise DeviceError(ErrorCode.OBSERVATION_STALE, "Gripper mode or calibration mismatch", stage=stage)
+        return float(np.clip((width - c.gripper_closed_m) / (c.gripper_open_m - c.gripper_closed_m), 0, 1))
+
+    def _state_from_feedback(self, name, data):
+        c = self.installation.calibration.arms[name]
+        opening = self._gripper_opening_from_feedback(name, data)
         measured = self._measured_flange(name, data)
         position, rpy = data["flange_position_m"], data["flange_rpy_rad"]
         if any(c.kinematic_joint_offsets_rad):
@@ -391,6 +395,8 @@ class ArmBody:
             checkpoint()
             before = self._preflight_feedback(self.robot.arms, checkpoint)
             measured = {n: d["joints_rad"] for n, d in before.items()}
+            gripper_start = {n: self._gripper_opening_from_feedback(n, data, stage="preflight")
+                             for n, data in before.items()}
             if operator_motion:
                 request, targets = prepare_operator_motion(self.installation, request, before)
             else:
@@ -441,9 +447,7 @@ class ArmBody:
                         if "hold_joints" in target:
                             check_hold_reference(n, target["hold_joints"], measured[n],
                                                  self.tracking_limits.hold_admission_joint_rad)
-                        c = self.installation.calibration.arms[n]
-                        target["gripper_opening"] = float(np.clip((before[n]["agx_gripper"]["width_m"] - c.gripper_closed_m) /
-                            (c.gripper_open_m - c.gripper_closed_m), 0, 1))
+                        target["gripper_opening"] = gripper_start[n]
                         target["preserve_gripper"] = True
                     minimum_duration = .2
                 elif home_timing:
@@ -459,9 +463,6 @@ class ArmBody:
                 raise
             checkpoint()
             period = 1 / self.robot.control_frequency_hz
-            gripper_start = {n: (before[n]["agx_gripper"]["width_m"] - self.installation.calibration.arms[n].gripper_closed_m) /
-                            (self.installation.calibration.arms[n].gripper_open_m - self.installation.calibration.arms[n].gripper_closed_m)
-                            for n in before}
             gripper_duration = max(abs(targets[n]["gripper_opening"] - gripper_start[n]) /
                                    self.installation.calibration.arms[n].motion_limits.gripper_speed_fraction_s for n in before)
             minimum_duration = max(minimum_duration, gripper_duration)
