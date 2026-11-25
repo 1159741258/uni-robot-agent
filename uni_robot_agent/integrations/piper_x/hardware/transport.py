@@ -16,7 +16,7 @@ import time
 
 import numpy as np
 
-from ..body.core.arm.contract import HOME_FEEDBACK_TOLERANCES_RAD
+from ..body.core.arm.contract import RECOVERY_FEEDBACK_TOLERANCES_RAD
 from ..environment.inspect import (
     ALL_FEEDBACK_IDS, CAN_FILTER, CAN_FRAME, FEEDBACK_IDS, STANDARD_DATA_MASK,
     FeedbackUnavailable, FeedbackWindow,
@@ -344,7 +344,7 @@ class SdkWriter:
         with self._write_lock:
             data = feedback()
             q = np.asarray(data["joints_rad"], dtype=float)
-            tolerance = HOME_FEEDBACK_TOLERANCES_RAD if getattr(self, "_allow_boundary_feedback", False) else 0.
+            tolerance = RECOVERY_FEEDBACK_TOLERANCES_RAD if getattr(self, "_allow_boundary_feedback", False) else 0.
             if (data["fault"] or data.get("motors_enabled") is not True
                     or not data["can_control"] or not data["joint_mode"]
                     or data["moving"] is not False or self.arm.has_comm_error()

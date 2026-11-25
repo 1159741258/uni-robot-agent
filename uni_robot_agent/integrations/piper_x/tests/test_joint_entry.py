@@ -105,6 +105,40 @@ def test_home_checks_connection_from_raw_feedback_to_legal_command_curve():
         geometry.plan_home(measured, targets, checkpoint=lambda: None)
 
 
+@pytest.mark.parametrize("joint", [2, 3])
+@pytest.mark.parametrize("side", [-1, 1])
+def test_home_feedback_allows_three_degrees_at_either_bound(joint, side):
+    bounds = SimpleNamespace(
+        joint_lower=[-1.] * 6, joint_upper=[1.] * 6,
+        motion_limits=SimpleNamespace(joint_step_rad=.07, eef_step_m=.06, eef_rotation_step_rad=.1),
+    )
+    geometry = RobotGeometry.__new__(RobotGeometry)
+    geometry.installation = SimpleNamespace(calibration=SimpleNamespace(arms={"left": bounds}))
+    geometry.collision_enabled = False
+    geometry.fk = lambda name, joints: np.eye(4)
+    raw = np.zeros(6)
+    raw[joint] = side * (1. + radians(3))
+    measured = {"left": raw}
+    targets = {"left": {"target_joints_rad": [0.] * 6}}
+
+    path = geometry.plan_home(measured, targets, checkpoint=lambda: None)
+    assert path[0]["left"][joint] == side
+    assert all(np.all(np.abs(row["left"]) <= 1.) for row in path)
+    geometry.check(measured, measured=True, home=True)
+    assert geometry.check_measured_segment(measured, path[0], home=True)
+    with pytest.raises(DeviceError, match="Joint range exceeded"):
+        geometry.check(measured, home=True)
+    if joint == 3:
+        with pytest.raises(DeviceError, match="Joint range exceeded"):
+            geometry.check_measured_segment(measured, path[0])
+
+    raw[joint] = side * (1. + radians(3.001))
+    with pytest.raises(DeviceError, match=f"left J{joint + 1} home feedback"):
+        geometry.plan_home(measured, targets, checkpoint=lambda: None)
+    with pytest.raises(DeviceError, match="Joint range exceeded"):
+        geometry.check(measured, measured=True, home=True)
+
+
 @pytest.mark.parametrize(("overrun_deg", "fault", "enabled", "admitted"), [
     (3., False, True, True),
     (3.01, False, True, False),

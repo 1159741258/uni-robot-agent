@@ -20,7 +20,7 @@ from uni_robot_agent.integrations.piper_x.body.core.observations import Observat
 from uni_robot_agent.integrations.piper_x.body.core.resources import ResourceLocks
 from ..config import Installation
 from .identity import verify_can
-from .planning import RobotGeometry, check_hold_reference
+from .planning import RobotGeometry, check_hold_reference, is_home_target
 from .path import ControlSitePath, JointTrajectory
 from .operator_motion import REQUEST_MODELS, parse_request, procedure_params, prepare as prepare_operator_motion
 from .transport import FeedbackUnavailable, PassiveCan, SdkWriter
@@ -426,6 +426,7 @@ class ArmBody:
                         travel_limited = True
             home_timing = bool(procedure == "move_joints_group" and request is not None
                                and request.request_context is not None and request.request_context.profile_id == "uni-home")
+            home_feedback = home_timing and is_home_target(measured, targets)
             entry_recovery = None
             try:
                 if not operator_motion and self.robot.motion_validation == "command_limits":
@@ -500,7 +501,7 @@ class ArmBody:
                     raise DeviceError(ErrorCode.OBSERVATION_STALE, "Measured start changed during preflight; observe and plan a new path", stage="preflight")
                 # Every next connection is checked again from measured joints.
                 # Admission tolerance is not a continuous collision guarantee.
-                self.geometry.check({n: current[n]["joints_rad"] for n in measured}, measured=True)
+                self.geometry.check({n: current[n]["joints_rad"] for n in measured}, measured=True, home=home_feedback)
                 submitted = False
                 elapsed = 0.
                 completed_ticks = 0
@@ -541,14 +542,16 @@ class ArmBody:
                                 raise InterruptedError("Path interrupted")
                             motion_checkpoint()
                             actual = {n: self._require_feedback(n) for n in measured}
-                            self.geometry.check({n: data["joints_rad"] for n, data in actual.items()}, measured=True)
+                            self.geometry.check({n: data["joints_rad"] for n, data in actual.items()},
+                                                measured=True, home=home_feedback)
                             self._check_joint_tracking(joint_guards, actual)
                             self._update_holds(monitors, actual)
                             self._check_pose_tracking(guards, actual, segment=tick)
                             if time.monotonic() >= end:
                                 break
                         measured_tick = {n: np.asarray(data["joints_rad"]) for n, data in actual.items()}
-                        if not self.geometry.check_measured_segment(measured_tick, command_row, checkpoint=motion_checkpoint):
+                        if not self.geometry.check_measured_segment(
+                                measured_tick, command_row, checkpoint=motion_checkpoint, home=home_feedback):
                             prefix_details = {"tick": tick,
                                 "connections": self.geometry.command_step_evidence(measured_tick, command_row)}
                             if not submitted:
@@ -594,7 +597,8 @@ class ArmBody:
                                            time.monotonic() + self.tracking_limits.settle_timeout_s)
                     while time.monotonic() < arrival_deadline:
                         actual = {n: self._require_feedback(n) for n in measured}
-                        self.geometry.check({n: data["joints_rad"] for n, data in actual.items()}, measured=True)
+                        self.geometry.check({n: data["joints_rad"] for n, data in actual.items()},
+                                            measured=True, home=home_feedback)
                         self._check_joint_tracking(joint_guards, actual)
                         self._update_holds(monitors, actual)
                         self._check_pose_tracking(guards, actual, segment=completed_ticks)

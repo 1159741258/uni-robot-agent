@@ -289,9 +289,10 @@ remain inside native limits. The receipt reports `joint_entry_recovery` and
 Larger excursions are rejected. The entry prefix retains raw feedback and runs
 only on request. A peer hold reference may be inside the same feedback envelope
 and must match fresh measured joints before dispatch.
-The built-in all-arm zero return can start its command curve at the nearest legal
-joint position for J2/J3 within 3° of the bounds, after checking the measured
-connection. Control recovery uses the same J2/J3 allowance for its range check
+The built-in all-arm zero return accepts measured J2/J3/J4 up to 3° beyond a
+command bound, inclusive. The command curve starts at the nearest legal joint
+position after checking the connection from the raw feedback. The feedback
+allowance applies during the return as well. Control recovery uses the J2/J3 allowance for its range check
 while still requiring fresh, stationary, healthy motor feedback.
 Exact-bound feedback alone does not trigger entry. Applying the margin to all
 boundary joints on the recovering arm avoids a peer joint drifting outside

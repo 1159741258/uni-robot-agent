@@ -30,6 +30,13 @@ MAX_PREFLIGHT_SAMPLES = 512
 ENTRY_COMMAND_MARGIN_RAD = .03
 
 
+def is_home_target(measured, targets):
+    return measured.keys() == targets.keys() and all(
+        "target_joints_rad" in target and np.shape(target["target_joints_rad"]) == (6,)
+        and np.all(np.abs(target["target_joints_rad"]) <= 1e-9) for target in targets.values()
+    )
+
+
 def check_hold_reference(name, reference, measured, tolerance):
     invalid = f"{name}: hold reference must contain one finite number per joint"
     try:
@@ -313,13 +320,17 @@ class RobotGeometry:
                                                                 value=float(solution.x[i]))
                                                            for i in range(6) if margins[i] < 1e-5]})
 
-    def check(self, positions, inflation=None, *, measured=False):
+    def check(self, positions, inflation=None, *, measured=False, home=False):
         capsules = []
         cal = self.installation.calibration
+        tolerance = 0.
+        if measured and not self.collision_enabled:
+            tolerance = ENTRY_FEEDBACK_TOLERANCES_RAD
+            if home:
+                tolerance = np.maximum(tolerance, HOME_FEEDBACK_TOLERANCES_RAD)
         for name, q in positions.items():
             c = cal.arms[name]
             q = np.asarray(q)
-            tolerance = ENTRY_FEEDBACK_TOLERANCES_RAD if measured and not self.collision_enabled else 0.
             if (q.shape != (6,) or not np.isfinite(q).all()
                     or np.any(q < np.asarray(c.joint_lower) - tolerance)
                     or np.any(q > np.asarray(c.joint_upper) + tolerance)):
@@ -402,13 +413,13 @@ class RobotGeometry:
                            math.ceil(np.sum(delta) / (limits.eef_rotation_step_rad / 4))))
         return max(counts)
 
-    def check_measured_segment(self, start, end, *, checkpoint=None):
+    def check_measured_segment(self, start, end, *, checkpoint=None, home=False):
         """Validate the actual start to the next target, not an assumed arrival.
 
         Collision mode repeats the preflight swept-volume proof. Command-limit
         mode retains native range and step checks on the measured connection.
         """
-        self.check(start, measured=not self.collision_enabled)
+        self.check(start, measured=True, home=home)
         self.check(end)
         if not self._within_command_step(start, end):
             return False
@@ -487,10 +498,7 @@ class RobotGeometry:
         checkpoint()
         # Only the built-in, all-arm zero request can use this entry rule.
         # Custom/partial targets and holds keep their original strict contract.
-        if measured.keys() != targets.keys() or any(
-            "target_joints_rad" not in t or np.shape(t["target_joints_rad"]) != (6,)
-            or not np.all(np.abs(t["target_joints_rad"]) <= 1e-9) for t in targets.values()
-        ):
+        if not is_home_target(measured, targets):
             return self.plan_joints(measured, targets, checkpoint=checkpoint)
         actual = {name: np.asarray(q, dtype=float) for name, q in measured.items()}
         start = {}
@@ -509,7 +517,7 @@ class RobotGeometry:
         # Feedback stays raw for tracking and for the live check before every
         # dispatch. Only the command curve starts at the nearest legal value.
         if any(not np.array_equal(start[n], actual[n]) for n in actual):
-            if not self.check_measured_segment(actual, start, checkpoint=checkpoint):
+            if not self.check_measured_segment(actual, start, checkpoint=checkpoint, home=True):
                 raise DeviceError(ErrorCode.LIMIT_VIOLATION, "Home entry exceeds command step limits", stage="preflight")
         return self.plan_joints(start, targets, checkpoint=checkpoint)
 
