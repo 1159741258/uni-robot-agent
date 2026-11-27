@@ -178,9 +178,11 @@ def test_recovery_requires_healthy_motors_even_near_joint_bounds(overrun_deg, fa
 ])
 def test_stop_uses_sdk_joint_limits_for_measured_hold(measured, limited):
     writer = SdkWriter.__new__(SdkWriter)
+    writer._allow_boundary_feedback = True
     writer._write_lock, writer._stopped = Lock(), Event()
     writer.calibration = SimpleNamespace(
         joint_lower=[-1., 0., -1., -1., -1., -1.], joint_upper=[1., 1., 0., 1., 1., 1.],
+        motion_limits=SimpleNamespace(joint_step_rad=.1),
     )
     writer.arm = Mock()
     writer.arm.has_comm_error.return_value = False
@@ -190,12 +192,36 @@ def test_stop_uses_sdk_joint_limits_for_measured_hold(measured, limited):
 
     receipt = writer.stop(lambda: data)
 
-    writer.arm.move_j.assert_called_once_with(measured)
+    writer.arm.move_j.assert_called_once_with(limited)
     assert writer._stopped.is_set()
     assert receipt["measured_joints_rad"] == measured
     assert receipt["joint_target_rad"] == limited
     assert receipt["hold_command_sent"] and receipt["feedback_timing"] == timing
     assert receipt["physical_stop_guaranteed"] is False
+
+
+@pytest.mark.parametrize(("measured_j2", "command_limits", "joint_step"), [
+    (-.4, True, .5),
+    (-.01, False, .1),
+    (-.02, True, .01),
+])
+def test_stop_keeps_admission_closed_for_excessive_hold_correction(measured_j2, command_limits, joint_step):
+    writer = SdkWriter.__new__(SdkWriter)
+    writer._allow_boundary_feedback = command_limits
+    writer._write_lock, writer._stopped = Lock(), Event()
+    writer.calibration = SimpleNamespace(
+        joint_lower=[-1., 0., -1., -1., -1., -1.], joint_upper=[1.] * 6,
+        motion_limits=SimpleNamespace(joint_step_rad=joint_step),
+    )
+    writer.arm = Mock()
+    data = dict(joints_rad=[0., measured_j2, 0., 0., 0., 0.], fault=False, motors_enabled=True,
+                can_control=True, joint_mode=True)
+
+    with pytest.raises(RuntimeError, match="allowed correction"):
+        writer.stop(lambda: data)
+
+    assert writer._stopped.is_set()
+    writer.arm.move_j.assert_not_called()
 
 
 @pytest.mark.parametrize("measured", [[0.] * 5, [float("nan")] * 6])

@@ -164,6 +164,33 @@ def operate(installation: Installation, procedure: str, params: dict, directory:
     return receipt
 
 
+def _next_ack_sample(client, config, ids, boundary, previous):
+    """Wait briefly for advancing feedback from every arm in the quiet group."""
+    deadline = time.monotonic() + config.max_age_s
+    clock = host_clock_id()
+    request = {"device_ids": ids, "freshness": {"max_age_s": config.max_age_s, "on_stale": "error"}}
+    while (remaining := deadline - time.monotonic()) > 0:
+        readings = client.call("read_state", request, timeout_s=min(remaining, config.rpc_timeout_s))["devices"]
+        if set(readings) != set(ids):
+            raise OperatorError("Missing arm feedback during acknowledgement")
+        now = time.monotonic_ns()
+        snapshot = {}
+        for device, reading in readings.items():
+            timing = reading.get("timing") or {}
+            stamp = int(timing.get("received_monotonic_ns", 0))
+            joints = np.asarray(reading.get("signals", {}).get("joint_position_rad"), dtype=float)
+            if (reading.get("freshness") != "fresh" or reading.get("fault") or reading.get("error")
+                    or reading.get("moving") is not False or not 0 < stamp <= now + 1_000_000
+                    or not clock or timing.get("clock_id") != clock
+                    or joints.shape != (6,) or not np.isfinite(joints).all()):
+                raise OperatorError("Fresh advancing stationary fault-free feedback is required")
+            snapshot[device] = (stamp, joints, timing)
+        if all(stamp > max(boundary, previous.get(device, 0)) for device, (stamp, _, _) in snapshot.items()):
+            return snapshot
+        time.sleep(min(.01, max(0., deadline - time.monotonic())))
+    raise OperatorError("Timed out waiting for fresh advancing arm feedback during acknowledgement")
+
+
 def acknowledge(installation: Installation, operation_ids: list[str], operator: str, note: str,
                 directory: Path, *, client=None, admin_token_env=None, interval_s=.1) -> dict:
     """Verify a quiet all-arm group and record acknowledgement of original unknown operations."""
@@ -192,25 +219,13 @@ def acknowledge(installation: Installation, operation_ids: list[str], operator: 
         samples = []
         for index in range(7):
             _quiet(client, config)
-            readings = client.call("read_state", {"device_ids": ids,
-                "freshness": {"max_age_s": config.max_age_s, "on_stale": "error"}})["devices"]
-            if set(readings) != set(ids):
-                raise OperatorError("Missing arm feedback during acknowledgement")
             snapshot = {}
-            for device, reading in readings.items():
-                stamp = int((reading.get("timing") or {}).get("received_monotonic_ns", 0))
-                joints = np.asarray(reading.get("signals", {}).get("joint_position_rad"), dtype=float)
-                if (reading.get("freshness") != "fresh" or reading.get("fault") or reading.get("error")
-                        or reading.get("moving") is not False or stamp <= max(boundary, previous.get(device, 0))
-                        or stamp > time.monotonic_ns()+1_000_000
-                        or reading.get("timing", {}).get("clock_id") != host_clock_id()
-                        or joints.shape != (6,) or not np.isfinite(joints).all()):
-                    raise OperatorError("Fresh advancing stationary fault-free feedback is required")
+            for device, (stamp, joints, timing) in _next_ack_sample(client, config, ids, boundary, previous).items():
                 first.setdefault(device, joints.copy())
                 if float(np.max(np.abs(joints-first[device]))) > .005:
                     raise OperatorError("Joint feedback changed during manual verification")
                 previous[device] = stamp
-                snapshot[device] = {"joints_rad": joints.tolist(), "timing": reading["timing"]}
+                snapshot[device] = {"joints_rad": joints.tolist(), "timing": timing}
             checks = client.call("check", {"device_ids": ids})["devices"]
             if set(checks) != set(ids) or any(c.get("checks", {}).get("feedback", {}).get("state") != "pass" or
                    c.get("checks", {}).get("controller", {}).get("state") != "pass" for c in checks.values()):

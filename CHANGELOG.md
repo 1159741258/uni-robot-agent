@@ -22,8 +22,9 @@
   flange and registered grasp site. Check each timed prefix against the
   remaining operation budget and retain its timing bounds in the Body receipt.
 - Record unfinished episodes that exhaust their wall-time budget as
-  `wall_time_limit`. Keep genuine provider failures and execution uncertainty
-  in their respective categories.
+  `wall_time_limit`. Preserve explicit environment verdicts and record the
+  agent stop reason separately. Keep provider failures and execution
+  uncertainty in their respective categories.
 
 - Retime all-arm Piper-X zero targets in `move_joints_group` with the FK clock.
   Use strict home feedback bounds by default and support a commissioned
@@ -59,9 +60,16 @@
 
 - Move Piper-X near-bound entry targets 0.03 rad inside native limits and retain
   strict measured entry verification. Apply the margin to other boundary joints
-  on the recovering arm while retaining unaffected arms. Report stationary
+  on the recovering arm while retaining unaffected arms. Reserve the planned
+  entry travel time after dispatch and preserve the previous gripper command
+  for moves that explicitly preserve the gripper. Report stationary
   feedback separately from failed hold requests and unknown operations; these
   observations never clear quarantine or replay motion.
+
+- Bound Piper-X software-stop corrections to the admitted recovery margin
+  and the calibrated joint step. Use the same millimetre feedback margin in
+  operator and episode gripper reads. Allow a bounded wait for newer CAN
+  samples during operator acknowledgement.
 
 - Add the Piper-X physical integration with its native Body runtime, pinned
   installation/calibration configuration and dual-arm whole-path control. It

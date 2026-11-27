@@ -88,6 +88,15 @@ def procedure_params(procedure: str) -> dict:
     return expand(schema["properties"])
 
 
+def normalized_gripper_feedback(calibration, data: dict) -> float:
+    """Normalize measured width within the native one-millimetre feedback margin."""
+    width = data["agx_gripper"].get("width_m")
+    low, high = calibration.gripper_closed_m, calibration.gripper_open_m
+    if type(width) not in (int, float) or not math.isfinite(width) or not low - .001 <= width <= high + .001:
+        raise ValueError("Gripper mode or calibration mismatch")
+    return float(np.clip((width - low) / (high - low), 0, 1))
+
+
 def prepare(installation, request: OperatorMotionRequest, before: dict):
     """Resolve selected native devices while holding every unselected arm."""
     try:
@@ -113,13 +122,8 @@ def prepare(installation, request: OperatorMotionRequest, before: dict):
             if data["moving"] is not False:
                 raise ValueError("Operator motion requires every arm stationary")
             calibration = installation.calibration.arms[name]
-            width = data["agx_gripper"].get("width_m")
-            if type(width) not in (int, float) or not math.isfinite(width):
-                raise ValueError("Calibrated gripper feedback is required")
-            opening = (width-calibration.gripper_closed_m)/(calibration.gripper_open_m-calibration.gripper_closed_m)
-            if not -.01 <= opening <= 1.01:
-                raise ValueError("Gripper feedback is outside the calibrated range")
-            target = {"hold_joints": list(data["joints_rad"]), "gripper_opening": float(np.clip(opening, 0, 1)),
+            opening = normalized_gripper_feedback(calibration, data)
+            target = {"hold_joints": list(data["joints_rad"]), "gripper_opening": opening,
                       "preserve_gripper": True, "duration_s": request.duration_s}
             if device in selected:
                 if isinstance(request, JointGroupRequest):

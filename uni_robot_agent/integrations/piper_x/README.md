@@ -286,6 +286,9 @@ targets 0.03 rad inside that bound, subject to the same step/speed limits.
 Unaffected arms and gripper openings are retained. All transmitted destinations
 remain inside native limits. The receipt reports `joint_entry_recovery` and
 `requested_targets_reached: false`, requiring fresh observation and replanning.
+Body sends the checked entry target once and reserves the planned travel and
+settling time after dispatch. The adapter retains the previous gripper drive
+command for joint-entry and IK prefixes that preserve the gripper.
 Larger excursions are rejected. The entry prefix retains raw feedback and runs
 only on request. A peer hold reference may be inside the same feedback envelope
 and must match fresh measured joints before dispatch.
@@ -298,6 +301,11 @@ throughout home, and measured arrival also requires the usual target tolerance
 and settling checks. All transmitted joint targets remain inside the original
 bounds. Control recovery uses the separate J2/J3 allowance and requires fresh,
 stationary, healthy motor feedback.
+Software stop sends a measured-position hold only when the correction to the
+nearest legal target is within the joint-step limit and the applicable
+feedback range. Outside that range the stop stays latched with an unconfirmed
+hold. Operator and episode gripper feedback share a 1 mm margin at calibrated
+endpoints.
 Exact-bound feedback alone does not trigger entry. Applying the margin to all
 boundary joints on the recovering arm avoids a peer joint drifting outside
 while the original outlier recovers. The margin accommodates small measured

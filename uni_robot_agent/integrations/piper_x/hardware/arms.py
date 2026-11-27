@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
+from dataclasses import replace
 import math
 import threading
 import time
@@ -22,7 +23,9 @@ from ..config import Installation
 from .identity import verify_can
 from .planning import RobotGeometry, check_hold_reference, is_home_target
 from .path import ControlSitePath, JointTrajectory
-from .operator_motion import REQUEST_MODELS, parse_request, procedure_params, prepare as prepare_operator_motion
+from .operator_motion import (
+    REQUEST_MODELS, normalized_gripper_feedback, parse_request, procedure_params, prepare as prepare_operator_motion,
+)
 from .transport import FeedbackUnavailable, PassiveCan, SdkWriter
 from uni_robot_agent.integrations.piper_x.environment.kinematics import Kinematics, distance, from_eef
 
@@ -158,11 +161,10 @@ class ArmBody:
         return self._state_from_feedback(name, self._readers[name].read())
 
     def _gripper_opening_from_feedback(self, name, data, *, stage=None):
-        c = self.installation.calibration.arms[name]
-        width = data["agx_gripper"].get("width_m")
-        if width is None or not c.gripper_closed_m - .001 <= width <= c.gripper_open_m + .001:
-            raise DeviceError(ErrorCode.OBSERVATION_STALE, "Gripper mode or calibration mismatch", stage=stage)
-        return float(np.clip((width - c.gripper_closed_m) / (c.gripper_open_m - c.gripper_closed_m), 0, 1))
+        try:
+            return normalized_gripper_feedback(self.installation.calibration.arms[name], data)
+        except (KeyError, ValueError) as error:
+            raise DeviceError(ErrorCode.OBSERVATION_STALE, "Gripper mode or calibration mismatch", stage=stage) from error
 
     def _state_from_feedback(self, name, data):
         c = self.installation.calibration.arms[name]
@@ -526,10 +528,16 @@ class ArmBody:
                 command_trace = []
                 path_started_at = time.monotonic()
                 next_command_at = path_started_at
-                guards = {n: PoseTrackingGuard(self.tracking_limits,
+                entry_duration = trajectory.duration if entry_recovery is not None else 0.
+                # The native controller executes a single bounded entry target. Keep
+                # the measured start in the tracking window for its planned travel time.
+                tracking = self.tracking_limits
+                if entry_recovery is not None and entry_duration > tracking.lag_s:
+                    tracking = replace(tracking, lag_s=entry_duration)
+                guards = {n: PoseTrackingGuard(tracking,
                     int(data["timing"]["received_monotonic_ns"]) / 1e9, self._tracking_pose(n, data))
                     for n, data in current.items()}
-                joint_guards = {n: JointTrackingGuard(self.tracking_limits,
+                joint_guards = {n: JointTrackingGuard(tracking,
                     int(data["timing"]["received_monotonic_ns"])/1e9, data["joints_rad"])
                     for n, data in current.items() if "target_joints_rad" in targets[n]}
                 actual = current
@@ -547,7 +555,8 @@ class ArmBody:
                             if cancel.is_set() or self._blocked.is_set() or time.monotonic() >= deadline:
                                 raise InterruptedError("Path interrupted before command dispatch")
 
-                        end = min(max(path_started_at + tick * tick_s, next_command_at),
+                        scheduled = path_started_at if entry_recovery is not None else path_started_at + tick * tick_s
+                        end = min(max(scheduled, next_command_at),
                                   deadline - self.robot.stop_timeout_s)
                         command_row = trajectory.at(tick / ticks)
                         while True:
@@ -571,6 +580,9 @@ class ArmBody:
                                     "Measured start exceeds next command step", stage="preflight", details=prefix_details)
                             residual_prefix = True
                             break
+                        if entry_recovery is not None and time.monotonic() + entry_duration > execution_deadline:
+                            raise DeviceError(ErrorCode.LIMIT_VIOLATION,
+                                "Joint entry no longer fits the execution budget", stage="preflight")
                         if time.monotonic() + self.robot.stop_timeout_s >= deadline:
                             if not submitted:
                                 raise DeviceError(ErrorCode.LIMIT_VIOLATION,
@@ -607,7 +619,7 @@ class ArmBody:
                                                max_gap_s=self.tracking_limits.settle_max_gap_s) for n in measured}
                     arrival_observations = {n: {} for n in measured}
                     arrival_deadline = min(deadline - self.robot.stop_timeout_s,
-                                           time.monotonic() + self.tracking_limits.settle_timeout_s)
+                                           final_sent_at + entry_duration + self.tracking_limits.settle_timeout_s)
                     while time.monotonic() < arrival_deadline:
                         actual = {n: self._require_feedback(n) for n in measured}
                         arrival_joints = check_measured(actual)
@@ -750,10 +762,12 @@ class ArmBody:
             # This lock is independent of dispatch and stops only this Body's arms.
             with ThreadPoolExecutor(max_workers=max(1, len(self._writers))) as pool:
                 evidence = dict(pool.map(stop, self._writers.items()))
+            holds_sent = bool(evidence) and all(item.get("hold_command_sent") is True for item in evidence.values())
             self._stop_receipt = {"robot_id": self.robot.robot_id, "devices": evidence,
                 "stop_id": uuid.uuid4().hex, "held_at_monotonic_ns": str(time.monotonic_ns()),
-                "status": "requested" if evidence else "not_required", "physical_stop_guaranteed": False}
-            if recoverable and evidence and all(item.get("hold_command_sent") is True for item in evidence.values()):
+                "status": ("requested" if holds_sent else "unknown") if evidence else "not_required",
+                "physical_stop_guaranteed": False}
+            if recoverable and holds_sent:
                 self._resume_stop_id = self._stop_receipt["stop_id"]
             return self._stop_receipt
 

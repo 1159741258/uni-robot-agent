@@ -337,9 +337,13 @@ class SdkWriter:
             if measured.shape != (6,) or not np.isfinite(measured).all():
                 raise RuntimeError("Position hold requires six finite measured joints")
             c = self.calibration
-            # move_j clamps the measured hold target to the commissioned SDK bounds.
-            target = np.clip(measured, c.joint_lower, c.joint_upper).tolist()
-            self.arm.move_j(measured.tolist())
+            lower, upper = np.asarray(c.joint_lower), np.asarray(c.joint_upper)
+            tolerance = (np.minimum(RECOVERY_FEEDBACK_TOLERANCES_RAD, c.motion_limits.joint_step_rad)
+                         if self._allow_boundary_feedback else 0.)
+            if np.any(measured < lower - tolerance) or np.any(measured > upper + tolerance):
+                raise RuntimeError("Position hold would exceed the allowed correction from measured joints")
+            target = np.clip(measured, lower, upper).tolist()
+            self.arm.move_j(target)
             if self.arm.has_comm_error():
                 raise RuntimeError("Position-hold transmission outcome is unknown")
         return {"stop_requested": True, "hold_command_sent": True,

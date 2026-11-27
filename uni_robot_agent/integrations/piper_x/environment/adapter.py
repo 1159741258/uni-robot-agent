@@ -482,15 +482,18 @@ class Adapter:
                     if time.monotonic() >= deadline:
                         raise
                     self.control.blocked.wait(.01)
-            self._commands.update(grippers)
-            for name, grip in grippers.items():
-                state.arms[name].gripper_command = grip
+            gripper_preserved = (diagnostics.get("gripper_preserved")
+                                 or diagnostics.get("prefix_reason") == "joint_entry_recovery")
+            if not rejected and not gripper_preserved:
+                self._commands.update(grippers)
+                for name, grip in grippers.items():
+                    state.arms[name].gripper_command = grip
             self.control.end_action()
             stationary = all(arm.metadata.get("moving") is False for arm in state.arms.values())
             if rejected:
                 if not stationary:
                     raise RuntimeError("Preflight rejection group has no stationary feedback")
-            if rejected or diagnostics.get("gripper_preserved") or diagnostics.get("prefix_reason") == "joint_entry_recovery":
+            if rejected and executed == "partial":
                 self._measured_commands(state)
             accepted = diagnostics["reason"] == "completed" or (
                 diagnostics["reason"] == "reachable_prefix" and diagnostics.get("execution") == "wholepath")
