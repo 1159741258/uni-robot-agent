@@ -457,6 +457,12 @@ unset and the shared replanning gate in `operator_required`. Later observations
 can show stillness while the gate continues to require operator recovery. This
 prefix-recovery limitation remains open.
 
+If an assembled camera set ages past the configured freshness limit, the
+adapter discards it and makes up to two new acquisitions. Each attempt uses a
+new request timestamp and the original freshness and alignment checks. Other
+camera errors propagate immediately. Observation provenance records the number
+of attempts as `capture_attempts`.
+
 Stop the environment with Ctrl-C or SIGTERM. Like ARX, its exit handler calls
 `backend.finish("operator_cancelled")` on a separate thread outside the action
 lock. Body closes admission and verifies fresh stationary feedback. Piper uses

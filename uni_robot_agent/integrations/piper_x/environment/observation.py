@@ -153,7 +153,26 @@ def decode_packet(sample, at, *, max_age_s, window_s=.05, depth_enabled: bool = 
         "request": at, "hardware_synchronized": False, "rectified": True}
 
 
+class ObservationExpired(ValueError):
+    """A valid packet aged out while the requested camera set was assembled."""
+
+
 def capture(adapter, names):
+    """Bounded fresh acquisition; never reuse expired frames or replay actions."""
+    names = list(names)
+    for attempt in range(3):
+        try:
+            frames, provenance = _capture_once(adapter, names)
+        except ObservationExpired:
+            if attempt == 2:
+                raise
+            continue
+        for metadata in provenance.values():
+            metadata["capture_attempts"] = attempt + 1
+        return frames, provenance
+
+
+def _capture_once(adapter, names):
     clock = host_clock_id()
     if not clock:
         raise ValueError("Run the environment service on the same Linux host as Body")
@@ -208,5 +227,5 @@ def capture(adapter, names):
     now = time.time_ns()
     if any(now - timestamp_ns(m["source_times"]["rgb"]["source_timestamp_ns"]) > adapter.config.cameras[name].max_age_s * 1e9
            for name, m in provenance.items()):
-        raise ValueError("Camera packet expired while assembling observation")
+        raise ObservationExpired("Camera packet expired while assembling observation")
     return frames, provenance
