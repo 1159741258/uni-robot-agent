@@ -45,7 +45,7 @@ Every procedure accepts the following optional fields.
 | `start_joint_intervals` | Mapping covering every arm, each with six inclusive `[lower, upper]` intervals |
 | `joint_tolerance_rad` | Positive settling tolerance up to `0.2`, bounded by the commissioned native tolerance |
 | `gripper_tolerance` | Positive normalized tolerance below `0.5`, bounded by the commissioned native tolerance |
-| `request_context` | `profile_id` and lowercase 64-character `profile_sha256`; `uni-home` selects the built-in home clock |
+| `request_context` | Audit metadata containing `profile_id` and lowercase 64-character `profile_sha256` |
 
 `duration_s` must fit inside `max_duration_s`. Native trajectory timing may
 increase the duration for commissioned velocity and acceleration limits.
@@ -55,15 +55,30 @@ The trajectory must fit the budget with settling and stopping reserves.
 An over-budget operator request is rejected in preflight. Runtime interruption
 can produce a partial outcome.
 
-## Built-in home timing
+## All-arm home timing
 
-`move_joints_group` selects the FK timing clock when
-`request_context.profile_id` is `uni-home`, the evaluation application's built-in
-home identity. Cartesian Body requests with a flange or commissioned grasp-site
-reference also use FK timing. Gripper procedures, `joint_zero`, operator
-`home` and other explicit reset profiles use the original serial-chain timing.
+`move_joints_group` selects the FK timing clock when the request explicitly
+targets zero on all six joints of every configured arm (within 1e-9 rad).
+This covers the operator CLI's all-arm `home` and the evaluator's built-in
+home. Cartesian Body requests with a flange or commissioned grasp-site
+reference also use FK timing. Partial and nonzero joint-group moves, gripper
+procedures and `joint_zero` use the original serial-chain timing.
 Permissions, the joint path, peer holds, gripper preservation, trajectory
 preflight, measured connection checks, tracking and stop handling still apply.
+
+In `command_limits` mode, each arm calibration can set
+`home_feedback_tolerances_rad` to six values in native joint order, from zero
+through 3 degrees expressed in radians. The default is six zeros. The allowance
+applies to measured joints starting outside their limits and ends for each joint
+as soon as it enters range. Every commanded target and the measured arrival
+must satisfy the commissioned joint limits. Collision mode keeps strict bounds
+throughout.
+
+When upgrading an installation that relied on the earlier fixed allowances,
+commission any required tolerances and update the calibration hash before
+enabling them. Evaluator clients that perform a home-entry preview should read
+each arm's calibrated tolerances and verify arrival against the strict joint
+limits. Use the reset plan ID for request tracing.
 
 The evaluation budget uses the same native entry point as execution.
 

@@ -7,8 +7,9 @@ from __future__ import annotations
 
 import hashlib
 import json
+from math import radians
 from pathlib import Path
-from typing import Literal
+from typing import Annotated, Literal
 
 from pydantic import Field, field_validator, model_validator
 
@@ -224,6 +225,9 @@ class ArmCalibration(Contract):
     joint_upper: list[FiniteFloat] = Field(min_length=6, max_length=6)
     motion_limits: MotionLimits
     joint_speed_limits_rad_s: list[FiniteFloat] | None = Field(default=None, min_length=6, max_length=6)
+    home_feedback_tolerances_rad: list[Annotated[FiniteFloat, Field(ge=0, le=radians(3))]] = Field(
+        default_factory=lambda: [0.] * 6, min_length=6, max_length=6,
+    )
     rotation_radius_m: FiniteFloat = Field(gt=0)
     tracking_tolerance_rad: FiniteFloat = Field(gt=0, le=.2)
     gripper_closed_m: FiniteFloat = Field(ge=0)

@@ -289,11 +289,14 @@ remain inside native limits. The receipt reports `joint_entry_recovery` and
 Larger excursions are rejected. The entry prefix retains raw feedback and runs
 only on request. A peer hold reference may be inside the same feedback envelope
 and must match fresh measured joints before dispatch.
-The built-in all-arm zero return accepts measured J2/J3/J4 up to 3° beyond a
-command bound, inclusive. The command curve starts at the nearest legal joint
-position after checking the connection from the raw feedback. The feedback
-allowance applies during the return as well. Control recovery uses the J2/J3 allowance for its range check
-while still requiring fresh, stationary, healthy motor feedback.
+An all-arm zero return through `move_joints_group` uses strict joint bounds by
+default. After station commissioning, `command_limits` installations can set
+six `home_feedback_tolerances_rad` values per arm, up to 3° each expressed in
+radians. The command curve starts at the nearest legal position after checking
+the connection from the raw feedback. An outlying joint uses its allowance
+until it returns inside the bounds, and measured arrival requires every joint
+to be in range. Control recovery uses the separate J2/J3 allowance and requires
+fresh, stationary, healthy motor feedback.
 Exact-bound feedback alone does not trigger entry. Applying the margin to all
 boundary joints on the recovering arm avoids a peer joint drifting outside
 while the original outlier recovers. The margin accommodates small measured
@@ -334,7 +337,8 @@ verified and measured-start seeds and report their limited search basis.
 
 Execution uses componentwise monotone cubic joint interpolation through the
 checked waypoints. Cartesian moves at the flange or commissioned grasp site
-use the same continuously bounded FK clock as built-in evaluation home.
+use the same continuously bounded FK clock as all-arm zero returns through
+`move_joints_group`.
 The clock varies progress along the curve within the commissioned joint speed,
 joint step, Cartesian speed, acceleration, rotation and step limits. Cartesian
 limits cover both the flange and TCP. The clock uses a uniform phase grid to

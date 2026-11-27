@@ -83,6 +83,7 @@ def test_invalid_hold_reference_has_known_no_execution(reference):
 def test_home_checks_connection_from_raw_feedback_to_legal_command_curve():
     bounds = SimpleNamespace(
         joint_lower=[-1., 0., -1., -1., -1., -1.], joint_upper=[1., 1., 0., 1., 1., 1.],
+        home_feedback_tolerances_rad=[0., radians(3), radians(3), 0., 0., 0.],
         motion_limits=SimpleNamespace(joint_step_rad=.06, eef_step_m=.06, eef_rotation_step_rad=.1),
     )
     geometry = RobotGeometry.__new__(RobotGeometry)
@@ -107,9 +108,12 @@ def test_home_checks_connection_from_raw_feedback_to_legal_command_curve():
 
 @pytest.mark.parametrize("joint", [2, 3])
 @pytest.mark.parametrize("side", [-1, 1])
-def test_home_feedback_allows_three_degrees_at_either_bound(joint, side):
+def test_home_feedback_allows_commissioned_tolerance_at_either_bound(joint, side):
+    tolerances = [0.] * 6
+    tolerances[joint] = radians(3)
     bounds = SimpleNamespace(
         joint_lower=[-1.] * 6, joint_upper=[1.] * 6,
+        home_feedback_tolerances_rad=tolerances,
         motion_limits=SimpleNamespace(joint_step_rad=.07, eef_step_m=.06, eef_rotation_step_rad=.1),
     )
     geometry = RobotGeometry.__new__(RobotGeometry)
@@ -124,10 +128,11 @@ def test_home_feedback_allows_three_degrees_at_either_bound(joint, side):
     path = geometry.plan_home(measured, targets, checkpoint=lambda: None)
     assert path[0]["left"][joint] == side
     assert all(np.all(np.abs(row["left"]) <= 1.) for row in path)
-    geometry.check(measured, measured=True, home=True)
-    assert geometry.check_measured_segment(measured, path[0], home=True)
+    home_entry_tolerances = {"left": tolerances}
+    geometry.check(measured, measured=True, home_entry_tolerances=home_entry_tolerances)
+    assert geometry.check_measured_segment(measured, path[0], home_entry_tolerances=home_entry_tolerances)
     with pytest.raises(DeviceError, match="Joint range exceeded"):
-        geometry.check(measured, home=True)
+        geometry.check(measured, home_entry_tolerances=home_entry_tolerances)
     if joint == 3:
         with pytest.raises(DeviceError, match="Joint range exceeded"):
             geometry.check_measured_segment(measured, path[0])
@@ -136,7 +141,7 @@ def test_home_feedback_allows_three_degrees_at_either_bound(joint, side):
     with pytest.raises(DeviceError, match=f"left J{joint + 1} home feedback"):
         geometry.plan_home(measured, targets, checkpoint=lambda: None)
     with pytest.raises(DeviceError, match="Joint range exceeded"):
-        geometry.check(measured, measured=True, home=True)
+        geometry.check(measured, measured=True, home_entry_tolerances=home_entry_tolerances)
 
 
 @pytest.mark.parametrize(("overrun_deg", "fault", "enabled", "admitted"), [

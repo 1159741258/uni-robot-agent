@@ -433,9 +433,7 @@ class ArmBody:
                         target["target_position_m"] = goal[:3, 3].tolist()
                         target["target_rpy_rad"] = Rotation.from_matrix(goal[:3, :3]).as_euler("xyz").tolist()
                         travel_limited = True
-            home_timing = bool(procedure == "move_joints_group" and request is not None
-                               and request.request_context is not None and request.request_context.profile_id == "uni-home")
-            home_feedback = home_timing and is_home_target(measured, targets)
+            home = procedure == "move_joints_group" and is_home_target(measured, targets)
             entry_recovery = None
             ik_prefix = {}
             try:
@@ -452,7 +450,7 @@ class ArmBody:
                             check_hold_reference(n, target["hold_joints"], measured[n],
                                                  self.tracking_limits.hold_admission_joint_rad)
                     minimum_duration = .2
-                elif home_timing:
+                elif home:
                     path = self.geometry.plan_home(measured, targets, checkpoint=checkpoint)
                 elif operator_motion:
                     path = self.geometry.plan_joints(measured, targets, checkpoint=checkpoint)
@@ -479,7 +477,7 @@ class ArmBody:
                 not offset.any() or np.array_equal(offset, np.asarray(
                     self.installation.calibration.arms[name].T_flange_from_grasp)[:3, 3])
                 for name, offset in cartesian_offsets.items())
-            fk_timing = home_timing or (registered_path and entry_recovery is None)
+            fk_timing = home or (registered_path and entry_recovery is None)
             if fk_timing and self.robot.trajectory_frequency_hz is not None:
                 period = 1 / self.robot.trajectory_frequency_hz
             trajectory = JointTrajectory(path, self.geometry, minimum_duration, fk_timing=fk_timing, checkpoint=checkpoint)
@@ -501,6 +499,24 @@ class ArmBody:
             if trajectory.duration > execution_deadline - time.monotonic():
                 raise DeviceError(ErrorCode.LIMIT_VIOLATION,
                     "Trajectory preflight exhausted the execution budget", stage="preflight")
+            calibrations = self.installation.calibration.arms
+            home_entry_tolerances = None
+            if home:
+                home_entry_tolerances = {
+                    name: np.where(np.asarray(q) != path[0][name], calibrations[name].home_feedback_tolerances_rad, 0.)
+                    for name, q in measured.items()
+                }
+
+            def check_measured(data):
+                joints = {name: np.asarray(row["joints_rad"]) for name, row in data.items()}
+                self.geometry.check(joints, measured=True, home_entry_tolerances=home_entry_tolerances)
+                if home_entry_tolerances is not None:
+                    # Each joint loses its entry allowance once it is inside its bounds.
+                    for name, q in joints.items():
+                        c = calibrations[name]
+                        home_entry_tolerances[name][(q >= c.joint_lower) & (q <= c.joint_upper)] = 0.
+                return joints
+
             with self._dispatch_lock:
                 checkpoint()
                 # Planning can be slow. Do not execute a path from an obsolete start.
@@ -510,7 +526,7 @@ class ArmBody:
                     raise DeviceError(ErrorCode.OBSERVATION_STALE, "Measured start changed during preflight; observe and plan a new path", stage="preflight")
                 # Every next connection is checked again from measured joints.
                 # Admission tolerance is not a continuous collision guarantee.
-                self.geometry.check({n: current[n]["joints_rad"] for n in measured}, measured=True, home=home_feedback)
+                check_measured(current)
                 submitted = False
                 elapsed = 0.
                 completed_ticks = 0
@@ -551,16 +567,15 @@ class ArmBody:
                                 raise InterruptedError("Path interrupted")
                             motion_checkpoint()
                             actual = {n: self._require_feedback(n) for n in measured}
-                            self.geometry.check({n: data["joints_rad"] for n, data in actual.items()},
-                                                measured=True, home=home_feedback)
+                            measured_tick = check_measured(actual)
                             self._check_joint_tracking(joint_guards, actual)
                             self._update_holds(monitors, actual)
                             self._check_pose_tracking(guards, actual, segment=tick)
                             if time.monotonic() >= end:
                                 break
-                        measured_tick = {n: np.asarray(data["joints_rad"]) for n, data in actual.items()}
                         if not self.geometry.check_measured_segment(
-                                measured_tick, command_row, checkpoint=motion_checkpoint, home=home_feedback):
+                                measured_tick, command_row, checkpoint=motion_checkpoint,
+                                home_entry_tolerances=home_entry_tolerances):
                             prefix_details = {"tick": tick,
                                 "connections": self.geometry.command_step_evidence(measured_tick, command_row)}
                             if not submitted:
@@ -607,8 +622,7 @@ class ArmBody:
                                            time.monotonic() + self.tracking_limits.settle_timeout_s)
                     while time.monotonic() < arrival_deadline:
                         actual = {n: self._require_feedback(n) for n in measured}
-                        self.geometry.check({n: data["joints_rad"] for n, data in actual.items()},
-                                            measured=True, home=home_feedback)
+                        arrival_joints = check_measured(actual)
                         self._check_joint_tracking(joint_guards, actual)
                         self._update_holds(monitors, actual)
                         self._check_pose_tracking(guards, actual, segment=completed_ticks)
@@ -624,10 +638,10 @@ class ArmBody:
                                 gripper_tolerance=request.gripper_tolerance if request else None)
                             errors["gripper_arrival_required"] = require_open
                             errors["gripper_opening_deferred"] = targets[n]["gripper_opening"] == 1. and not require_open
-                            if entry_recovery is not None:
-                                c = self.installation.calibration.arms[n]
-                                within = within and bool(np.all(np.asarray(data["joints_rad"]) >= c.joint_lower)
-                                                         and np.all(np.asarray(data["joints_rad"]) <= c.joint_upper))
+                            if home or entry_recovery is not None:
+                                c = calibrations[n]
+                                q = arrival_joints[n]
+                                within = within and bool(np.all(q >= c.joint_lower) and np.all(q <= c.joint_upper))
                             window = windows[n]
                             new_sample = window.last_stamp is None or stamp > window.last_stamp
                             if new_sample:

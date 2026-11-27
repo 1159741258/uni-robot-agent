@@ -25,10 +25,10 @@
   `wall_time_limit`. Keep genuine provider failures and execution uncertainty
   in their respective categories.
 
-- Retime built-in Piper-X evaluation home requests with an opt-in FK clock.
-  Certify continuous flange/TCP speed and acceleration, angular speed and step
-  limits along the unchanged joint curve. Share `JointTrajectory(...,
-  fk_timing=True)` between native execution and evaluation budgeting.
+- Retime all-arm Piper-X zero targets in `move_joints_group` with the FK clock.
+  Use strict home feedback bounds by default and support a commissioned
+  per-arm entry allowance in command-limits mode. Keep reset profile identity
+  as receipt metadata.
 
 - Complete Piper-X tracking-stop recovery through an identified native resume
   operation under a new lease, preserving unknown-outcome quarantine and estop

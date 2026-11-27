@@ -53,7 +53,6 @@ ENTRY_FEEDBACK_TOLERANCES_RAD = (
     ENTRY_FEEDBACK_TOLERANCE_RAD,
 )
 RECOVERY_FEEDBACK_TOLERANCES_RAD = (0., *ENTRY_FEEDBACK_TOLERANCES_RAD[1:3], 0., 0., 0.)
-HOME_FEEDBACK_TOLERANCES_RAD = (0., *ENTRY_FEEDBACK_TOLERANCES_RAD[1:3], math.radians(3), 0., 0.)
 
 
 def problems(device: dict[str, Any], *, require_motion: bool = True) -> list[str]:
