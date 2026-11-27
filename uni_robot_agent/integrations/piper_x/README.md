@@ -293,10 +293,11 @@ An all-arm zero return through `move_joints_group` uses strict joint bounds by
 default. After station commissioning, `command_limits` installations can set
 six `home_feedback_tolerances_rad` values per arm, up to 3° each expressed in
 radians. The command curve starts at the nearest legal position after checking
-the connection from the raw feedback. An outlying joint uses its allowance
-until it returns inside the bounds, and measured arrival requires every joint
-to be in range. Control recovery uses the separate J2/J3 allowance and requires
-fresh, stationary, healthy motor feedback.
+the connection from the raw feedback. The allowance applies to feedback
+throughout home, and measured arrival also requires the usual target tolerance
+and settling checks. All transmitted joint targets remain inside the original
+bounds. Control recovery uses the separate J2/J3 allowance and requires fresh,
+stationary, healthy motor feedback.
 Exact-bound feedback alone does not trigger entry. Applying the margin to all
 boundary joints on the recovering arm avoids a peer joint drifting outside
 while the original outlier recovers. The margin accommodates small measured

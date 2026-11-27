@@ -69,16 +69,16 @@ preflight, measured connection checks, tracking and stop handling still apply.
 In `command_limits` mode, each arm calibration can set
 `home_feedback_tolerances_rad` to six values in native joint order, from zero
 through 3 degrees expressed in radians. The default is six zeros. The allowance
-applies to measured joints starting outside their limits and ends for each joint
-as soon as it enters range. Every commanded target and the measured arrival
-must satisfy the commissioned joint limits. Collision mode keeps strict bounds
-throughout.
+applies to measured feedback during preflight, motion and arrival of the
+all-arm home request. Every commanded target must satisfy the commissioned
+joint limits. Measured arrival must also satisfy the usual joint target
+tolerance and settling checks. Collision mode keeps strict bounds throughout.
 
 When upgrading an installation that relied on the earlier fixed allowances,
 commission any required tolerances and update the calibration hash before
-enabling them. Evaluator clients that perform a home-entry preview should read
-each arm's calibrated tolerances and verify arrival against the strict joint
-limits. Use the reset plan ID for request tracing.
+enabling them. Evaluator clients should read each arm's calibrated tolerances
+for the home feedback bounds and apply the separate joint target tolerance to
+verify arrival. Use the reset plan ID for request tracing.
 
 The evaluation budget uses the same native entry point as execution.
 

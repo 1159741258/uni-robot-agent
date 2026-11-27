@@ -128,11 +128,10 @@ def test_home_feedback_allows_commissioned_tolerance_at_either_bound(joint, side
     path = geometry.plan_home(measured, targets, checkpoint=lambda: None)
     assert path[0]["left"][joint] == side
     assert all(np.all(np.abs(row["left"]) <= 1.) for row in path)
-    home_entry_tolerances = {"left": tolerances}
-    geometry.check(measured, measured=True, home_entry_tolerances=home_entry_tolerances)
-    assert geometry.check_measured_segment(measured, path[0], home_entry_tolerances=home_entry_tolerances)
+    geometry.check(measured, measured=True, home=True)
+    assert geometry.check_measured_segment(measured, path[0], home=True)
     with pytest.raises(DeviceError, match="Joint range exceeded"):
-        geometry.check(measured, home_entry_tolerances=home_entry_tolerances)
+        geometry.check(measured, home=True)
     if joint == 3:
         with pytest.raises(DeviceError, match="Joint range exceeded"):
             geometry.check_measured_segment(measured, path[0])
@@ -141,7 +140,7 @@ def test_home_feedback_allows_commissioned_tolerance_at_either_bound(joint, side
     with pytest.raises(DeviceError, match=f"left J{joint + 1} home feedback"):
         geometry.plan_home(measured, targets, checkpoint=lambda: None)
     with pytest.raises(DeviceError, match="Joint range exceeded"):
-        geometry.check(measured, measured=True, home_entry_tolerances=home_entry_tolerances)
+        geometry.check(measured, measured=True, home=True)
 
 
 @pytest.mark.parametrize(("overrun_deg", "fault", "enabled", "admitted"), [

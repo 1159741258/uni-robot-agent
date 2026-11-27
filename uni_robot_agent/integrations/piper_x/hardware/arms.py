@@ -500,21 +500,10 @@ class ArmBody:
                 raise DeviceError(ErrorCode.LIMIT_VIOLATION,
                     "Trajectory preflight exhausted the execution budget", stage="preflight")
             calibrations = self.installation.calibration.arms
-            home_entry_tolerances = None
-            if home:
-                home_entry_tolerances = {
-                    name: np.where(np.asarray(q) != path[0][name], calibrations[name].home_feedback_tolerances_rad, 0.)
-                    for name, q in measured.items()
-                }
 
             def check_measured(data):
                 joints = {name: np.asarray(row["joints_rad"]) for name, row in data.items()}
-                self.geometry.check(joints, measured=True, home_entry_tolerances=home_entry_tolerances)
-                if home_entry_tolerances is not None:
-                    # Each joint loses its entry allowance once it is inside its bounds.
-                    for name, q in joints.items():
-                        c = calibrations[name]
-                        home_entry_tolerances[name][(q >= c.joint_lower) & (q <= c.joint_upper)] = 0.
+                self.geometry.check(joints, measured=True, home=home)
                 return joints
 
             with self._dispatch_lock:
@@ -574,8 +563,7 @@ class ArmBody:
                             if time.monotonic() >= end:
                                 break
                         if not self.geometry.check_measured_segment(
-                                measured_tick, command_row, checkpoint=motion_checkpoint,
-                                home_entry_tolerances=home_entry_tolerances):
+                                measured_tick, command_row, checkpoint=motion_checkpoint, home=home):
                             prefix_details = {"tick": tick,
                                 "connections": self.geometry.command_step_evidence(measured_tick, command_row)}
                             if not submitted:
@@ -638,7 +626,7 @@ class ArmBody:
                                 gripper_tolerance=request.gripper_tolerance if request else None)
                             errors["gripper_arrival_required"] = require_open
                             errors["gripper_opening_deferred"] = targets[n]["gripper_opening"] == 1. and not require_open
-                            if home or entry_recovery is not None:
+                            if entry_recovery is not None:
                                 c = calibrations[n]
                                 q = arrival_joints[n]
                                 within = within and bool(np.all(q >= c.joint_lower) and np.all(q <= c.joint_upper))
