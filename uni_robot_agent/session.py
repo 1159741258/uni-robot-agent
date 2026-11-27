@@ -586,7 +586,7 @@ def _finalize_run(assembly, subscriptions, args, result, error_msg, started, *, 
             metadata=outcome.metadata,
         )
     elif (getattr(result, "stop_reason", None) == "wall_time_limit"
-          and not result.success and outcome.accepted and outcome.success is not True):
+          and not result.success and outcome.accepted and outcome.success is None):
         outcome = replace(outcome, accepted=False, failure_category="wall_time_limit")
         error_msg = error_msg or result.error or "Episode wall-time limit reached"
     # Physical episodes must not be replayed by provider/lifecycle overrides.
