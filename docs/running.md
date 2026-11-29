@@ -765,8 +765,9 @@ history continues aging the retained camera metadata as new observations arrive.
 All action arguments, result state/feedback, assistant text, reasoning and
 compaction summaries remain. User/reference images, explicitly retained
 observations (`observation.retain_in_context=true`), unknown image provenance and
-unfinished call batches are protected. Native compaction requests receive the
-unmodified history. These rules do not guarantee retention of every transient
+unfinished call batches are protected. Native compaction applies the same observation
+window while preserving text and calls. It bypasses the policy token limit so
+compaction can summarize over-budget text. These rules do not guarantee retention of every transient
 visual fact: use a larger horizon when evidence has not been recorded as memory.
 
 The window never deletes whole turns to meet a budget. An optional

@@ -137,7 +137,7 @@ class CodexResponsesBinding:
         self._sdk_events = sdk_events or CodexAgentEventAdapter()
 
     def request_context(self, request: dict[str, Any] | None) -> RequestContext:
-        # Compaction asks for the complete previous context, even under a sliding window.
+        # Compaction preserves text and calls; the selected policy still filters images.
         return RequestContext(
             metadata=_request_agent_metadata(request),
             preserve_history=_is_compaction_request(request or {}),
