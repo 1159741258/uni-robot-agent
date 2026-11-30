@@ -30,8 +30,12 @@ def public_files(root: Path) -> dict[str, bytes]:
         for path in sorted((root / directory).rglob('*')):
             if not path.is_file() or '__pycache__' in path.parts:
                 continue
+            relative = path.relative_to(root)
+            # Test suites under the Python package are checkout-only.
+            if directory == 'uni_robot_agent' and 'tests' in relative.parts[1:-1]:
+                continue
             if path.suffix in SOURCE_SUFFIXES or path.name in SOURCE_NAMES:
-                files[path.relative_to(root).as_posix()] = path.read_bytes()
+                files[relative.as_posix()] = path.read_bytes()
     return files
 
 
