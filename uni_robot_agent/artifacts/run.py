@@ -29,7 +29,7 @@ def build_run_result(
     record = {
         "config": public_config(args),
         "task_success": outcome.success,
-        "steps": env_meta.get("steps"),
+        "steps": env_meta.get("steps", env_meta.get("native_steps")),
         "score": env_meta.get("score"),
         "accepted": outcome.accepted,
         "retryable": outcome.retryable,
