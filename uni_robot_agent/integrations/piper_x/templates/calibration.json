@@ -38,6 +38,8 @@
         "joint_speed_rad_s": null,
         "gripper_speed_fraction_s": null
       },
+      "joint_speed_limits_rad_s": null,
+      "home_feedback_tolerances_rad": [0, 0, 0, 0, 0, 0],
       "rotation_radius_m": null,
       "tracking_tolerance_rad": null,
       "gripper_closed_m": null,
@@ -76,6 +78,8 @@
         "joint_speed_rad_s": null,
         "gripper_speed_fraction_s": null
       },
+      "joint_speed_limits_rad_s": null,
+      "home_feedback_tolerances_rad": [0, 0, 0, 0, 0, 0],
       "rotation_radius_m": null,
       "tracking_tolerance_rad": null,
       "gripper_closed_m": null,

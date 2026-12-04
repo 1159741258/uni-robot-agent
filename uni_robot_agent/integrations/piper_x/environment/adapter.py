@@ -32,6 +32,14 @@ OPERATOR_RECOVERY = ("Movement stays blocked until an operator checks the robot 
                      "environment service. capture_scene and finish remain available.")
 
 
+def _operation_hold_reports(operations: dict) -> dict:
+    reports = {}
+    for operation in operations.values():
+        payload = operation.get("result") or (operation.get("error") or {}).get("details") or {}
+        reports.update(payload.get("hold_reports") or {})
+    return reports
+
+
 def _pose_rpy(t):
     """World [x,y,z,roll,pitch,yaw], the form a move target uses."""
     rpy = Rotation.from_matrix(t[:3, :3]).as_euler("xyz")
@@ -54,6 +62,7 @@ class Adapter:
         self._resume = None
         self._blocked = None
         self._recovery_count = 0
+        self._native_resume_stop_id: str | None = None
         self._recovery_lock = threading.RLock()
         try:
             self.camera_client = camera_client or BodyClient(config.cameras_body, timeout_s=config.rpc_timeout_s)
@@ -98,7 +107,8 @@ class Adapter:
                 joint_names=arm.joint_names, joint_tracking_tolerance_rad=arm.tracking_tolerance_rad)
                 for name, arm in config.arms.items()],
             cameras=[CameraDescription(name=name, role="scene" if camera.parent == "world" else "wrist",
-                has_calibration=camera.T_parent_from_optical is not None)
+                has_depth=config.depth_enabled,
+                has_calibration=config.calibration_enabled and camera.T_parent_from_optical is not None)
                 for name, camera in config.cameras.items()],
             control_frequency_hz=config.control_frequency_hz, max_episode_steps=config.max_episode_steps,
             # The service already publishes one snapshot per request; a smaller
@@ -151,13 +161,22 @@ class Adapter:
                 # Fresh post-stop samples, no owner, no active work, and the pinned
                 # identity plus device readiness.
                 confirm_unowned_idle(self.config, self.client)
-                self.limits = verify(self.client, self.config)
+                self.limits = verify(self.client, self.config, verify_readiness=self._native_resume_stop_id is None)
                 self._fresh_state()
                 previous.close()
                 self._recovery_count += 1
                 self.control = self._new_control(f"body-journal-recovery-{self._recovery_count}.jsonl")
                 self.control.record("recovery_requested", recovery_reason=reason)
                 self.control.acquire()
+                if self._native_resume_stop_id is not None:
+                    operation = self.control.invoke_group([a.device_id for a in self.config.arms.values()],
+                        "resume_control", {"stop_id": self._native_resume_stop_id})
+                    results = self.control.wait_operations([operation])
+                    result = results[operation].get("result") or {}
+                    if result.get("resumed") is not True or result.get("stop_id") != self._native_resume_stop_id:
+                        raise BodyError("native_resume_unverified")
+                    self._native_resume_stop_id = None
+                    self.limits = verify(self.client, self.config)
                 self.control.record("recovery_ready", replayed_operations=False)
             except Exception as error:
                 self._blocked = {"reason": f"recovery_failed: {type(error).__name__}", "stop": previous.evidence}
@@ -239,7 +258,7 @@ class Adapter:
             source_ns = timestamp_ns(timing.get("source_timestamp_ns"))
             now_ns = time.time_ns()
             if (timing.get("clock_id") != host_clock_id() or timing.get("source_clock") != "unix_realtime"
-                    or timing.get("source_semantics") not in {"controller_status_publication", "host_can_receive"}
+                    or timing.get("source_semantics") not in {"controller_status_publication", "host_can_receive", "host_can_kernel_receive"}
                     or source_ns > now_ns + 1_000_000 or now_ns - source_ns > self.config.max_age_s * 1e9
                     or (after_ns is not None and source_ns <= after_ns)):
                 raise RuntimeError("Arm feedback source time is stale or uses a different clock")
@@ -287,6 +306,10 @@ class Adapter:
     def validate_commands(self, commands, mode):
         if not commands:
             raise RequestRejected("Empty command sequence")
+        # In a Piper-X whole path JointTarget is a measured hold reference.
+        # Body checks fresh feedback and chooses the legal entry endpoint itself.
+        hold_tolerances = (contract.ENTRY_FEEDBACK_TOLERANCES_RAD
+                           if self.config.motion_validation == "command_limits" else (0.,) * 6)
         for command in commands:
             if not isinstance(command, PoseCommand) or set(command.arms) != set(self.config.arms):
                 raise RequestRejected(f"Commands must name every arm: {sorted(self.config.arms)}")
@@ -295,9 +318,13 @@ class Adapter:
             for name, target in command.arms.items():
                 if isinstance(target, JointTarget):
                     config = self.config.arms[name]
-                    if len(target.joints) != len(config.joint_names) or any(not lo <= q <= hi for q, lo, hi in
-                            zip(target.joints, config.joint_lower, config.joint_upper)):
-                        raise RequestRejected("Joint target outside commissioned limits")
+                    if len(target.joints) != len(config.joint_names):
+                        raise RequestRejected(f"{name}: hold reference must name every joint")
+                    for joint, q, lo, hi, tolerance in zip(
+                            config.joint_names, target.joints, config.joint_lower, config.joint_upper, hold_tolerances):
+                        if not lo - tolerance <= q <= hi + tolerance:
+                            raise RequestRejected(
+                                f"{name} {joint}: hold reference {q:.5f} rad is outside the admitted feedback range")
 
 
     def _blocked_receipt(self, reason, message, *, execution_outcome, **evidence):
@@ -306,7 +333,10 @@ class Adapter:
         state = self.read_state()
         if state.metadata.get("feedback_fresh"):
             self._measured_commands(state)
+        hold_reports = _operation_hold_reports(evidence.get("operations", {}))
+        hold_reports.update(((evidence.get("native_error") or {}).get("details") or {}).get("hold_reports") or {})
         diagnostics = {"reason": reason, "message": f"{message} {OPERATOR_RECOVERY}",
+                       "hold_reports": hold_reports,
                        "stop": self.control.evidence, **evidence}
         self.control.record("blocked_receipt", execution_outcome=execution_outcome, **diagnostics)
         return StepReceipt(accepted=False, state=state, diagnostics=diagnostics, execution_outcome=execution_outcome,
@@ -358,6 +388,7 @@ class Adapter:
                     execution_outcome=outcome, operations=operations)
             self._measured_commands(state)
             diagnostics = {"reason": "tracking_interrupted",
+                "hold_reports": _operation_hold_reports(operations),
                 "message": f"The arm stopped before the waypoint ({', '.join(reasons)}); the group is confirmed "
                            "idle. The next command takes control again; this one is not replayed.",
                 "tracking_reasons": reasons, "stop": stop, "operations": operations}
@@ -377,10 +408,37 @@ class Adapter:
                 return "incomplete_group_report"
         try:
             confirm_unowned_idle(self.config, self.client)
-            verify(self.client, self.config)
+            limits = verify(self.client, self.config, verify_readiness=False)
+            native_resume = [item["resume_control"] for item in limits.values()]
+            if any(native_resume):
+                stop_ids = {((op.get("error") or {}).get("details") or {}).get("stop", {}).get("stop_id")
+                            for op in failures}
+                if not all(native_resume) or len(stop_ids) != 1 or None in stop_ids:
+                    return "native_resume_evidence_incomplete"
+                self._native_resume_stop_id = stop_ids.pop()
+            else:
+                verify(self.client, self.config)
         except Exception as error:
             return f"recovery_preflight_failed: {type(error).__name__}"
         return None
+
+    def _planning_error(self, operation):
+        error = {**(operation.get("error") or {})}
+        details = dict(error.get("details") or {})
+        alternative = details.get("orientation_alternative")
+        if alternative and alternative.get("status") == "verified_endpoint":
+            for name, config in self.config.arms.items():
+                if alternative["frame"] == f"{config.device_id}/base":
+                    flange = from_eef(alternative["flange_position_m"], alternative["flange_rpy_rad"])
+                    world = np.asarray(config.T_world_from_controller) @ flange @ np.asarray(config.T_native_from_grasp)
+                    alternative = {**alternative, "arm": name, "frame": "world",
+                                   "control_site": config.grasp_site, "pose": [*world[:3, 3].tolist(),
+                                       *Rotation.from_matrix(world[:3, :3]).as_euler("xyz").tolist()]}
+                    break
+            else:
+                alternative = {**alternative, "status": "unmapped_native_frame"}
+            details["orientation_alternative"] = alternative
+        return {**error, "details": details, "device_ids": operation.get("device_ids", [])}
 
     def _execute_body(self, action, grippers):
         try:
@@ -398,10 +456,14 @@ class Adapter:
                 return self._interrupted_receipt(error)
             except PreflightBlocked as error:
                 rejected = error
-                messages = [(op.get("error") or {}).get("message", "Native preflight rejected the target")
-                            for op in error.operations.values() if op["state"] == "failed"]
-                diagnostics = {"reason": "command_limit", "operations": error.operations,
-                    "message": "; ".join(messages)}
+                planning_errors = [self._planning_error(op)
+                                   for op in error.operations.values() if op["state"] == "failed"]
+                messages = [item.get("message", "Native preflight rejected the target") for item in planning_errors]
+                motor_block = any((item.get("details") or {}).get("reason") == "motor_health"
+                                  for item in planning_errors)
+                diagnostics = {"reason": "motor_health" if motor_block else "command_limit",
+                    "operations": error.operations, "message": "; ".join(messages),
+                    "planning_errors": planning_errors}
                 if all(op["state"] == "failed" for op in error.operations.values()):
                     self.steps -= 1  # Every member explicitly reports no execution.
                     executed = "none"
@@ -420,14 +482,18 @@ class Adapter:
                     if time.monotonic() >= deadline:
                         raise
                     self.control.blocked.wait(.01)
-            self._commands.update(grippers)
-            for name, grip in grippers.items():
-                state.arms[name].gripper_command = grip
+            gripper_preserved = (diagnostics.get("gripper_preserved")
+                                 or diagnostics.get("prefix_reason") == "joint_entry_recovery")
+            if not rejected and not gripper_preserved:
+                self._commands.update(grippers)
+                for name, grip in grippers.items():
+                    state.arms[name].gripper_command = grip
             self.control.end_action()
             stationary = all(arm.metadata.get("moving") is False for arm in state.arms.values())
             if rejected:
                 if not stationary:
                     raise RuntimeError("Preflight rejection group has no stationary feedback")
+            if rejected and executed == "partial":
                 self._measured_commands(state)
             accepted = diagnostics["reason"] == "completed" or (
                 diagnostics["reason"] == "reachable_prefix" and diagnostics.get("execution") == "wholepath")
@@ -489,8 +555,20 @@ class Adapter:
                            "hold_reports": result.get("hold_reports", {})}
             if prefix:
                 diagnostics["prefix_reason"] = result.get("prefix_reason")
+                details = result.get("prefix_details")
+                if details and "planning_error" in details:
+                    details = {**details, "planning_error": self._planning_error({"error": details["planning_error"]})}
+                diagnostics["prefix_details"] = details
+                diagnostics["gripper_preserved"] = result.get("gripper_preserved", False)
                 diagnostics["message"] = ("Body executed the reachable part of this path. Inspect the measured "
                                           "pose and prefix reason, observe again and plan a new target.")
+                if diagnostics["prefix_reason"] == "ik_limit":
+                    diagnostics["message"] = ("Body reached the checked prefix before an IK limit and preserved the "
+                                              "grippers. Observe again and send a new target. If the task permits, "
+                                              "the suggested orientation is an endpoint candidate for a new command.")
+                if diagnostics["prefix_reason"] == "joint_entry_recovery":
+                    diagnostics["message"] = ("Body returned the measured joints inside their limits. The requested "
+                                              "pose and gripper change are pending. Observe again and plan a new move.")
             return diagnostics
         return self._execute(action, {n: t.gripper for n, t in command.arms.items()})
 

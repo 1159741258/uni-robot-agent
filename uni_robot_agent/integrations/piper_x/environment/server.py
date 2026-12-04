@@ -6,11 +6,18 @@ import threading
 from uni_robot_agent.artifacts.run import write_json_atomic
 
 
-def build_service(installation, output_dir, *, episode_id, instruction, execute=False, max_episode_steps=None):
+def build_service(installation, output_dir, *, episode_id, instruction, execute=False, max_episode_steps=None,
+                  depth_enabled: bool = True, calibration_enabled: bool = True):
     from uni_robot_agent.artifacts.store import ArtifactStore
     from uni_robot_agent.integrations.piper_x.environment.adapter import Adapter
     from uni_robot_agent.services.environment.contracts import EpisodeInfo
     from uni_robot_agent.services.environment.service import EnvironmentService
+    config = installation.environment(execute=execute, depth_enabled=depth_enabled,
+                                      calibration_enabled=calibration_enabled)
+    if max_episode_steps is not None:
+        if not 0 < max_episode_steps <= config.max_episode_steps:
+            raise ValueError("Run step budget exceeds station cap")
+        config.max_episode_steps = max_episode_steps
     output_dir = Path(output_dir).resolve()
     output_dir.mkdir(parents=True, exist_ok=False)
     audit = installation.audit()
@@ -18,11 +25,6 @@ def build_service(installation, output_dir, *, episode_id, instruction, execute=
     audit["software"] = fingerprint()
     write_json_atomic(output_dir / "deployment.redacted.json", audit)
     write_json_atomic(output_dir / "configuration.redacted.json", installation.redacted_configuration())
-    config = installation.environment(execute=execute)
-    if max_episode_steps is not None:
-        if not 0 < max_episode_steps <= config.max_episode_steps:
-            raise ValueError("Run step budget exceeds station cap")
-        config.max_episode_steps = max_episode_steps
     adapter = Adapter(config, output_dir, episode_id=episode_id)
     adapter.description.metadata.update(arm_roles={n: a.role for n, a in installation.robot.arms.items()},
                                         deployment=audit)

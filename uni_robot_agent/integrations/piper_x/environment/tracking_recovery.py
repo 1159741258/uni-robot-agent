@@ -38,6 +38,10 @@ def tracking_reason(error):
         return reason
     if reason != 'tracking_deviation' or details.get('hold_command_sent') is not True:
         return None
+    if details.get('space') == 'joint':
+        error, limit = details.get('max_joint_error_rad'), details.get('joint_tolerance_rad')
+        return reason if (all(type(v) in (int, float) and math.isfinite(v) for v in (error, limit))
+                          and error > limit > 0) else None
     limits = details.get('tracking_limits') or {}
     values = [details.get('position_error_m'), details.get('rotation_error_rad'),
               limits.get('position_m'), limits.get('rotation_rad')]

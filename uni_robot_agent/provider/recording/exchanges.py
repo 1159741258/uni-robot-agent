@@ -393,13 +393,16 @@ def get_model_exchange_error(
     exchanges = list(exchanges)
     if interrupted and exchanges:
         tail = exchanges[-1]
-        # A budget cut can leave a request pending or disconnect a valid response.
+        # A budget cut can cancel the final request or disconnect a valid response.
         pending = (tail.get("started_at") is not None and tail.get("finished_at") is None
                    and tail.get("status") is None)
         disconnected = (tail.get("client_disconnected") and tail.get("provider_complete")
                         and tail.get("status") == 200 and "response_error" in tail
                         and not tail["response_error"])
-        if (pending or disconnected) and not tail.get("error"):
+        error = tail.get("error")
+        cancelled = (isinstance(error, str) and error.startswith("ModelRequestCancelled: ")
+                     and tail.get("status") in (None, 200) and not tail.get("response_error"))
+        if cancelled or ((pending or disconnected) and not error):
             exchanges.pop()  # Resolve earlier retries without hiding an unresolved failure.
     for index, (exchange, following) in enumerate(iter_adjacent_exchanges(exchanges)):
         if not exchange.get("complete") or exchange.get("status") != 200:

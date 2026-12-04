@@ -2,9 +2,14 @@
 import argparse
 import json
 from pathlib import Path
+import sys
 
 
 def main(argv=None):
+    argv = sys.argv[1:] if argv is None else argv
+    if argv and argv[0] == "operator":
+        from .operator_cli import main as operator_main
+        return operator_main(argv[1:])
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
     commands.add_parser("camera-inventory", help="Read SDK and USB identities without starting camera streams")
@@ -16,12 +21,17 @@ def main(argv=None):
             sub.add_argument("--output", type=Path, required=True)
             sub.add_argument("--also", type=Path, action="append", default=[])
         if name == "environment":
+            sub.add_argument("--no-depth", action="store_true", help="Publish RGB observations without depth")
+            sub.add_argument("--no-camera-calibration", action="store_true",
+                             help="With --no-depth, omit camera intrinsics and extrinsics from observations")
             sub.add_argument("--output-dir", type=Path, required=True)
             sub.add_argument("--run-id", required=True)
             sub.add_argument("--instruction", required=True)
             sub.add_argument("--host", required=True)
             sub.add_argument("--port", required=True, type=int)
     args = parser.parse_args(argv)
+    if args.command == "environment" and args.no_camera_calibration and not args.no_depth:
+        parser.error("--no-camera-calibration requires --no-depth")
     if args.command == "camera-inventory":
         from .hardware.camera_identity import inventory
         print(json.dumps(inventory(), indent=2))
@@ -49,9 +59,11 @@ def main(argv=None):
         if not 1024 <= args.port <= 65535 or args.port in {b.port for b in installation.host.bodies.values()}:
             raise ValueError("Environment port is invalid or conflicts with a Body")
         from .environment.server import build_service, serve
-        service = build_service(installation, args.output_dir, episode_id=args.run_id, instruction=args.instruction, execute=args.execute)
+        service = build_service(installation, args.output_dir, episode_id=args.run_id, instruction=args.instruction,
+                                execute=args.execute, depth_enabled=not args.no_depth,
+                                calibration_enabled=not args.no_camera_calibration)
         serve(service, args.output_dir, host=args.host, port=args.port)
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())

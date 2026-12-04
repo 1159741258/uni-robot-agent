@@ -196,7 +196,10 @@ def _pose(values) -> Pose:
 
 def _rejection_evidence(diagnostics: dict) -> dict:
     """Keep the failed planning evidence; full diagnostics live in primitive receipts."""
-    evidence = {key: diagnostics[key] for key in ("reason", "arm", "solver", "message") if key in diagnostics}
+    evidence = {key: diagnostics[key] for key in (
+        "reason", "arm", "solver", "message", "planning_errors", "prefix_reason", "prefix_details",
+        "goal_joint_check",
+    ) if key in diagnostics}
     arms = {
         name: {key: item[key] for key in (
             "ik_status", "max_joint_delta_rad", "joint_delta_limit_rad", "exceeded_joint_indices", "recovery",
@@ -464,7 +467,8 @@ class MotionExecutor:
             "control_frames": {name: self.arms[name].control_frame for name in participants},
             "profile": request.profile,
             "arms": {name: {**tracker.feedback(), "target_gripper": tracker.gripper,
-                            "actual_gripper": state.arms[name].gripper, "gripper_command_submitted": steps > 0,
+                            "actual_gripper": state.arms[name].gripper,
+                            "gripper_command_submitted": steps > 0 and not receipt.diagnostics.get("gripper_preserved"),
                             **(_settled(openings[name]) if name in openings else
                                {"opening_reached": None, "opening_status":
                                 "not_requested" if targets[name].gripper is None else "unavailable"})}

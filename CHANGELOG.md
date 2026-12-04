@@ -2,6 +2,56 @@
 
 ## Unreleased
 
+- Add the Clean tool profile to Piper-X, with calibrated RGB and pure RGB
+  environment startup options.
+
+- Support calibrated per-joint Piper-X speed limits in both trajectory clocks
+  and report the certified per-joint bounds in FK timing receipts.
+
+- Reuse Piper-X IK evaluations and skip zero derivatives for held arms during
+  trajectory certification to reduce the time before the first motion command.
+
+- Fit and certify smoother FK speed ramps for Piper-X Cartesian moves and
+  built-in home. Sites can select a denser native trajectory target rate
+  independently of tool steps with `trajectory_frequency_hz`.
+
+- Drain fresh Piper-X CAN feedback bursts during reads. Continuously backlogged
+  or stale feedback still blocks motion under the existing receive limits.
+
+- Apply the continuously bounded FK clock to Piper-X Cartesian moves at the
+  flange and registered grasp site. Check each timed prefix against the
+  remaining operation budget and retain its timing bounds in the Body receipt.
+- Record unfinished episodes that exhaust their wall-time budget as
+  `wall_time_limit`. Preserve explicit environment verdicts and record the
+  agent stop reason separately. Keep provider failures and execution
+  uncertainty in their respective categories.
+
+- Retime all-arm Piper-X zero targets in `move_joints_group` with the FK clock.
+  Use strict home feedback bounds by default and support a commissioned
+  per-arm feedback allowance throughout home in command-limits mode. Keep
+  reset profile identity as receipt metadata.
+
+- Complete Piper-X tracking-stop recovery through an identified native resume
+  operation under a new lease, preserving unknown-outcome quarantine and estop
+  latches. Recompute shortened-path timing from each checked prefix while
+  retaining caller and gripper duration requirements.
+
+- Add Piper-X held-arm peak/cumulative drift reports, independent configurable
+  native settling and measured full-open confirmation. Legacy installation
+  files receive the documented settle defaults. Collision-mode native arrival
+  now uses `tracking_limits` independently of tool motion profiles.
+
+- Preserve evidenced Piper-X tracking interruptions for the shared recovery
+  flow, timestamp CAN feedback at kernel receipt and reject pending backlogs.
+  Use preflighted monotone joint curves with one bounded whole-path time base.
+  Upgrade Piper-X environment and Body runtimes together for kernel-RX history.
+
+- Improve Piper-X registered-grasp-site interpolation, bounded analytic-Jacobian
+  IK with a 2 mm optimized position tolerance, and adaptive path sampling. Stream
+  checked joint intervals with quintic commands and measured per-tick admission.
+  Preserve native planning residuals and prefix causes through shared gripper
+  feedback. Upgrade the planner, environment and Body runtimes together.
+
 - Share precise local-computation cancellation guidance across Clean, Direct,
   Hybrid and Code as Policy instead of limiting it to Code as Policy.
 
@@ -10,9 +60,16 @@
 
 - Move Piper-X near-bound entry targets 0.03 rad inside native limits and retain
   strict measured entry verification. Apply the margin to other boundary joints
-  on the recovering arm while retaining unaffected arms. Report stationary
+  on the recovering arm while retaining unaffected arms. Reserve the planned
+  entry travel time after dispatch and preserve the previous gripper command
+  for moves that explicitly preserve the gripper. Report stationary
   feedback separately from failed hold requests and unknown operations; these
   observations never clear quarantine or replay motion.
+
+- Bound Piper-X software-stop corrections to the admitted recovery margin
+  and the calibrated joint step. Use the same millimetre feedback margin in
+  operator and episode gripper reads. Allow a bounded wait for newer CAN
+  samples during operator acknowledgement.
 
 - Add the Piper-X physical integration with its native Body runtime, pinned
   installation/calibration configuration and dual-arm whole-path control. It

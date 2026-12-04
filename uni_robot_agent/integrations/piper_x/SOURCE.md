@@ -26,3 +26,13 @@ installed SDK version, driver source hash, firmware profile and reported version
 
 No vendor SDK, binary, URDF, mesh, measured calibration or evaluation output is
 bundled. Evaluation uses the official UNI CLI; there is no private task runner.
+
+Registered-site Cartesian interpolation and adaptive preflight refinement follow
+the repository's ARX ONE `ControlSitePath` and `EefPreflight` contracts. The
+Piper implementation retains its own URDF, calibrated controller coordinates,
+SciPy solver, joint-command transport and swept-volume validation.
+
+Motor-health decoding and admission checks adapt the contribution by
+`shenwentian.swt`, commit `4faa1259e52cce4ad151dcfad78cd2bff4760ac8`.
+This branch integrates those checks with kernel receive timestamps, bounded
+startup collection, native speed configuration and receipt-based tracking recovery.

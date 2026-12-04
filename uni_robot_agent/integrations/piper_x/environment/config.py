@@ -123,6 +123,8 @@ class Config(Contract):
     arms: dict[str, ArmConfig] = Field(min_length=1)
     cameras: dict[str, CameraConfig]
     execute: bool = False
+    depth_enabled: bool = True
+    calibration_enabled: bool = True
     motion_validation: Literal["collision", "command_limits"] = "collision"
     motion_execution: Literal["wholepath"] = "wholepath"
     normalized_opening_tolerance: FiniteFloat | None = Field(default=None, gt=0, le=.5)
@@ -138,6 +140,8 @@ class Config(Contract):
 
     @model_validator(mode="after")
     def complete(self):
+        if self.depth_enabled and not self.calibration_enabled:
+            raise ValueError("Disabling camera calibration requires depth_enabled=False")
         if len({x.device_id for x in self.arms.values()}) != len(self.arms):
             raise ValueError("Arm device identities must differ")
         if len({x.device_id for x in self.cameras.values()}) != len(self.cameras):

@@ -165,7 +165,7 @@ session assembles the selected modules against one Episode and owns their client
 `ToolAssembly` supplies providers, policies and prompt resources to the session.
 It replaces the fixed provider tuple and the separate evaluation-name whitelist.
 
-Each of the eight environment entry points declares its supported profiles.
+Each environment entry point declares its supported profiles.
 Shared `DIRECT_TOOLS`, `HYBRID_TOOLS` and `CLEAN_TOOLS` definitions avoid copying
 tool lists. Clean composes a selected `GripperTools` subset (`move`, `hold`)
 with capture-only `SceneTools` and `EpisodeTools` (`finish`). Capture-only

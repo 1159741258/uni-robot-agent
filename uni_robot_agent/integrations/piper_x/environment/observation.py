@@ -38,10 +38,12 @@ def rectify(rgb, depth, intrinsics):
         # labels. Avoid allocating full-resolution maps for an identity remap.
         return rgb, depth, k
     import cv2
-    h, w = depth.shape
+    h, w = rgb.shape[:2]
     mx, my = _rectification_maps(h, w, k, coeffs, model)
-    return (cv2.remap(rgb, mx, my, cv2.INTER_LINEAR),
-            cv2.remap(depth, mx, my, cv2.INTER_NEAREST), k)
+    rgb = cv2.remap(rgb, mx, my, cv2.INTER_LINEAR)
+    if depth is not None:
+        depth = cv2.remap(depth, mx, my, cv2.INTER_NEAREST)
+    return rgb, depth, k
 
 
 def _rectification_maps(h, w, k, coeffs, model):
@@ -96,8 +98,24 @@ def _build_rectification_maps(h, w, k, coeffs, model):
     return mx, my
 
 
-def decode_packet(sample, at, *, max_age_s, window_s=.05):
-    """Decode one RGB-D packet taken within ``window_s`` after the request time ``at``."""
+def _decode_depth(packet, h, w):
+    raw = base64.b64decode(packet["data_b64"], validate=True)
+    if packet["format"] == "u16le_b64":
+        depth = np.frombuffer(raw, dtype="<u2").reshape(h, w)
+    elif packet["format"] == "png16_b64":
+        with Image.open(io.BytesIO(raw)) as image:
+            if image.format != "PNG" or image.size != (w, h) or image.mode not in {"I", "I;16", "I;16B", "I;16L"}:
+                raise ValueError("Expected matching uint16 PNG depth")
+            depth = np.array(image)
+        if np.any(depth < 0) or np.any(depth > 65535):
+            raise ValueError("Depth outside uint16 range")
+    else:
+        raise ValueError("Unsupported depth encoding")
+    return depth.astype(np.float32) / 1000.
+
+
+def decode_packet(sample, at, *, max_age_s, window_s=.05, depth_enabled: bool = True):
+    """Decode color and optional depth from one timely, paired Body packet."""
     signals = sample["signals"]
     rgb_packet, depth_packet = signals["rgb"], signals.get("depth_png", signals.get("depth"))
     h, w = rgb_packet["height"], rgb_packet["width"]
@@ -112,18 +130,7 @@ def decode_packet(sample, at, *, max_age_s, window_s=.05):
         if image.format != "JPEG" or image.size != (w, h):
             raise ValueError("Expected matching JPEG color image")
         rgb = np.asarray(image.convert("RGB")).copy()
-    raw = base64.b64decode(depth_packet["data_b64"], validate=True)
-    if depth_packet["format"] == "u16le_b64":
-        depth = np.frombuffer(raw, dtype="<u2").reshape(h, w).copy()
-    elif depth_packet["format"] == "png16_b64":
-        with Image.open(io.BytesIO(raw)) as image:
-            if image.format != "PNG" or image.size != (w, h) or image.mode not in {"I", "I;16", "I;16B", "I;16L"}:
-                raise ValueError("Expected matching uint16 PNG depth")
-            depth = np.array(image)
-        if np.any(depth < 0) or np.any(depth > 65535):
-            raise ValueError("Depth outside uint16 range")
-    else:
-        raise ValueError("Unsupported depth encoding")
+    depth = _decode_depth(depth_packet, h, w) if depth_enabled else None
     timing = sample["timing"]
     if timing.get("source_time_error"):
         raise ValueError("Body camera clock mapping is invalid")
@@ -141,12 +148,31 @@ def decode_packet(sample, at, *, max_age_s, window_s=.05):
     color = signals["intrinsics"]["color"]
     if (color["height"], color["width"]) != (h, w):
         raise ValueError("Intrinsics resolution mismatch")
-    rgb, depth, k = rectify(rgb, depth.astype(np.float32) / 1000., color)
+    rgb, depth, k = rectify(rgb, depth, color)
     return rgb, depth, k, {"sequence": sequence, "source_times": times,
         "request": at, "hardware_synchronized": False, "rectified": True}
 
 
+class ObservationExpired(ValueError):
+    """A valid packet aged out while the requested camera set was assembled."""
+
+
 def capture(adapter, names):
+    """Bounded fresh acquisition; never reuse expired frames or replay actions."""
+    names = list(names)
+    for attempt in range(3):
+        try:
+            frames, provenance = _capture_once(adapter, names)
+        except ObservationExpired:
+            if attempt == 2:
+                raise
+            continue
+        for metadata in provenance.values():
+            metadata["capture_attempts"] = attempt + 1
+        return frames, provenance
+
+
+def _capture_once(adapter, names):
     clock = host_clock_id()
     if not clock:
         raise ValueError("Run the environment service on the same Linux host as Body")
@@ -164,7 +190,8 @@ def capture(adapter, names):
         received = time.monotonic()
         if len(samples) != 1:
             raise ValueError("Expected one post-request RGB-D sample")
-        rgb, depth, k, metadata = decode_packet(samples[0], at, max_age_s=config.max_age_s, window_s=window)
+        rgb, depth, k, metadata = decode_packet(samples[0], at, max_age_s=config.max_age_s,
+                                               window_s=window, depth_enabled=adapter.config.depth_enabled)
         metadata["capture_timing"] = {
             "query_s": received - started,
             "decode_rectify_s": time.monotonic() - received,
@@ -182,7 +209,7 @@ def capture(adapter, names):
     for name, (rgb, depth, k, metadata) in zip(names, packets):
         config = adapter.config.cameras[name]
         extrinsic = None
-        if config.T_parent_from_optical is not None:
+        if adapter.config.calibration_enabled and config.T_parent_from_optical is not None:
             extrinsic = np.asarray(config.T_parent_from_optical)
             if config.parent != "world":
                 arm = adapter.config.arms[config.parent]
@@ -193,11 +220,12 @@ def capture(adapter, names):
                 extrinsic = (np.asarray(arm.T_world_from_controller)
                     @ adapter.kinematics[config.parent].controller(matched["joint_position_rad"]) @ extrinsic)
                 metadata["joint_alignment"] = matched
-        frames[name] = CameraFrame(rgb, depth, k if extrinsic is not None else None, extrinsic)
+        calibration = None if adapter.config.calibration_enabled else {"status": "disabled"}
+        frames[name] = CameraFrame(rgb, depth, k if extrinsic is not None else None, extrinsic, calibration)
         provenance[name] = metadata
     # The packet must remain fresh when all cameras have been collected.
     now = time.time_ns()
     if any(now - timestamp_ns(m["source_times"]["rgb"]["source_timestamp_ns"]) > adapter.config.cameras[name].max_age_s * 1e9
            for name, m in provenance.items()):
-        raise ValueError("Camera packet expired while assembling observation")
+        raise ObservationExpired("Camera packet expired while assembling observation")
     return frames, provenance

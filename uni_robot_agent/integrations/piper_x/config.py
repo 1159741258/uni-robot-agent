@@ -7,8 +7,9 @@ from __future__ import annotations
 
 import hashlib
 import json
+from math import radians
 from pathlib import Path
-from typing import Literal
+from typing import Annotated, Literal
 
 from pydantic import Field, field_validator, model_validator
 
@@ -176,15 +177,25 @@ class Robot(Contract):
     required_cameras: list[str]
     calibration: FileRef
     motion_profiles: dict[Literal["standard", "approach", "precision"], MotionProfile]
+    tracking_limits: TrackingLimits = Field(default_factory=TrackingLimits)
     action_timeout_s: FiniteFloat = Field(gt=0, le=60)
     stop_timeout_s: FiniteFloat = Field(gt=0, le=30)
     feedback_max_age_s: FiniteFloat = Field(gt=0, le=.1)
     feedback_max_skew_s: FiniteFloat = Field(gt=0, le=.05)
     control_frequency_hz: FiniteFloat = Field(gt=0, le=30)
+    trajectory_frequency_hz: FiniteFloat | None = Field(default=None, gt=0, le=30)
+    native_speed_percent: int | None = Field(default=None, ge=1, le=100, strict=True)
     max_episode_steps: int = Field(gt=0)
+
+    @field_validator("tracking_limits", mode="before")
+    @classmethod
+    def tracking(cls, value):
+        return TrackingLimits.from_config(value)
 
     @model_validator(mode="after")
     def roles(self):
+        if self.trajectory_frequency_hz is not None and self.trajectory_frequency_hz < self.control_frequency_hz:
+            raise ValueError("Trajectory frequency must be at least the control frequency")
         roles = [a.role for a in self.arms.values()]
         if len(set(roles)) != len(roles) or not set(self.required_arm_roles) <= set(roles):
             raise ValueError("Missing or duplicate arm role")
@@ -213,6 +224,10 @@ class ArmCalibration(Contract):
     joint_lower: list[FiniteFloat] = Field(min_length=6, max_length=6)
     joint_upper: list[FiniteFloat] = Field(min_length=6, max_length=6)
     motion_limits: MotionLimits
+    joint_speed_limits_rad_s: list[FiniteFloat] | None = Field(default=None, min_length=6, max_length=6)
+    home_feedback_tolerances_rad: list[Annotated[FiniteFloat, Field(ge=0, le=radians(3))]] = Field(
+        default_factory=lambda: [0.] * 6, min_length=6, max_length=6,
+    )
     rotation_radius_m: FiniteFloat = Field(gt=0)
     tracking_tolerance_rad: FiniteFloat = Field(gt=0, le=.2)
     gripper_closed_m: FiniteFloat = Field(ge=0)
@@ -225,6 +240,9 @@ class ArmCalibration(Contract):
     def bounds(self):
         if self.gripper_open_m <= self.gripper_closed_m or any(a >= b for a, b in zip(self.joint_lower, self.joint_upper)):
             raise ValueError("Invalid commissioned joint/gripper range")
+        if self.joint_speed_limits_rad_s is not None and any(
+                not 0 < speed <= self.motion_limits.joint_speed_rad_s for speed in self.joint_speed_limits_rad_s):
+            raise ValueError("Per-joint speeds must be positive and within the commissioned joint speed")
         return self
 
 
@@ -348,16 +366,26 @@ class Installation:
     def audit(self) -> dict:
         # Hashes bind the declared deployment. Public records omit serials,
         # endpoints, credential references and absolute deployment paths.
+        robot_record = self.robot.model_dump(mode="json")
+        if self.robot.trajectory_frequency_hz is None:
+            robot_record.pop("trajectory_frequency_hz")  # Preserve existing installation fingerprints.
+        if self.robot.native_speed_percent is None:
+            robot_record.pop("native_speed_percent")
+        joint_speeds = {name: arm.joint_speed_limits_rad_s for name, arm in self.calibration.arms.items()
+                        if arm.joint_speed_limits_rad_s is not None}
         return {"robot_id": self.robot.robot_id, "host_id": self.host.host_id,
                 "model_sha256": self.model_hash, "calibration_sha256": self.robot.calibration.sha256,
                 "configuration_sha256": digest({"host": self._host_record,
-                                               "robot": self.robot.model_dump(mode="json")}),
+                                               "robot": robot_record}),
                 "sdk_version": self.model.sdk_version, "protocol": self.model.protocol,
                 "urdf_sha256": self.model.urdf.sha256, "collision_sha256": self.model.collision.sha256,
                 "firmware_profile": self.model.firmware_profile,
                 "motion_validation": self.robot.motion_validation,
                 "collision_checking_enabled": self.robot.motion_validation == "collision",
                 "motion_limits": {n: a.motion_limits.model_dump() for n, a in self.calibration.arms.items()},
+                **({"native_speed_percent": self.robot.native_speed_percent}
+                   if self.robot.native_speed_percent is not None else {}),
+                **({"joint_speed_limits_rad_s": joint_speeds} if joint_speeds else {}),
                 "arm_roles": {n: a.role for n, a in self.robot.arms.items()},
                 "cameras": {n: {"role": c.role, "parent_arm": c.parent_arm} for n, c in self.robot.cameras.items()},
                 "accepted_checks": sorted(self.calibration.accepted_checks),
@@ -384,7 +412,7 @@ class Installation:
         return {"model": model, "host": host, "robot": robot,
                 "calibration": self.calibration.model_dump(mode="json"), "audit": self.audit()}
 
-    def environment(self, *, execute=False):
+    def environment(self, *, execute=False, depth_enabled: bool = True, calibration_enabled: bool = True):
         from uni_robot_agent.integrations.piper_x.environment.config import Config
         if execute:
             self.require_motion()
@@ -399,7 +427,7 @@ class Installation:
                 "grasp_site": a.grasp_site, "grasp_site_description": a.grasp_site_description,
                 "rotation_radius_m": c.rotation_radius_m, "joint_names": self.model.joint_names,
                 "joint_lower": c.joint_lower, "joint_upper": c.joint_upper,
-                "tracking_tolerance_rad": TrackingLimits().settle_joint_rad,
+                "tracking_tolerance_rad": self.robot.tracking_limits.settle_joint_rad,
                 "kinematics": {"urdf": self.urdf, "sha256": self.model.urdf.sha256,
                     "root_link": self.model.root_link, "tip_link": self.model.tip_link,
                     "joint_offsets_rad": c.kinematic_joint_offsets_rad,
@@ -413,6 +441,7 @@ class Installation:
             raise ValueError("Tool-side camera names collide; rename the scene camera")
         return Config(robot_id=self.robot.robot_id, arms_body=body(self.robot.arms_body),
             cameras_body=body(self.robot.cameras_body), arms=arms, cameras=cameras, execute=execute,
+            depth_enabled=depth_enabled, calibration_enabled=calibration_enabled,
             motion_validation=self.robot.motion_validation,
             motion_profiles=self.robot.motion_profiles, action_timeout_s=self.robot.action_timeout_s,
             normalized_opening_tolerance=min(a.gripper_tolerance_m / (a.gripper_open_m-a.gripper_closed_m)

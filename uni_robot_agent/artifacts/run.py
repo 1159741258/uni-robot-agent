@@ -35,6 +35,7 @@ def build_run_result(
         "retryable": outcome.retryable,
         "failure_category": outcome.failure_category,
         "agent_finished": bool(agent_result.success) if agent_result else False,
+        "agent_stop_reason": getattr(agent_result, "stop_reason", None),
         "stop_reason": env_meta.get("stop_reason") or getattr(agent_result, "stop_reason", None),
         "integration": args.integration,
         "agent_backend": args.agent_backend,
