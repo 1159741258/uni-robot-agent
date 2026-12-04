@@ -38,6 +38,7 @@ class Observation:
     call_id: str
     item_index: int
     pinned: bool = False
+    derived: bool = False
 
     @property
     def metadata(self):
@@ -103,8 +104,11 @@ def _observation(slots, images, call_id, index):
             names = metadata.get("observed_cameras")
         if (isinstance(cameras, dict) and isinstance(names, list) and names
                 and (archived or len(names) == len(images)) and set(names).issubset(cameras)):
-            matches.append(Observation(payload, save, images, call_id, index,
-                                       pinned=metadata.get("retain_in_context") is True))
+            matches.append(Observation(
+                payload, save, images, call_id, index,
+                pinned=metadata.get("retain_in_context") is True,
+                derived=metadata.get("derived_observation") is True,
+            ))
     # Ambiguous ownership is kept unchanged, rather than guessing an image mapping.
     return matches[0] if len(matches) == 1 else None
 

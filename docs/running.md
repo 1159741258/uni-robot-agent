@@ -387,6 +387,13 @@ the provider gateway. Both require
 | `--context-min-recent-tool-images` | `3` |
 | `--context-image-eviction-batch-size` | `20` |
 
+For `observation_window`, `--context-max-derived-images-per-snapshot` defaults to
+`4`. Derived images such as localization overlays are retained independently of
+the source snapshot horizon, so repeated localization on one snapshot cannot
+accumulate an unbounded number of image attachments. Set this option higher when
+an episode needs more recent derived visual evidence; numerical tool results and
+saved artifacts are retained regardless.
+
 Input-token budgets use an estimate, not a model tokenizer. The recent-history
 counts refer to context blocks. `--context-min-recent-tool-images` controls the
 image-eviction phase; whole-block trimming can still remove those images.
@@ -757,8 +764,10 @@ Direct/Hybrid outputs and tool execution are unchanged.
 Select `--context-policy observation_window --context-observation-horizon 2`
 independently of the tool profile. This policy supports Responses and
 GenerateContent histories. It keeps the latest two distinct tool-observation
-groups, removing older images and their inline matrices together. The default
-`--context-keep-recent-blocks 4` retains camera descriptive metadata for the latest
+groups, removing older images and their inline matrices together. Derived images
+such as `locate` overlays have a separate per-snapshot limit of four by default
+(`--context-max-derived-images-per-snapshot`), so repeated localization does not
+make one protected snapshot unbounded. The default `--context-keep-recent-blocks 4` retains camera descriptive metadata for the latest
 four observation groups; older groups retain snapshot/time/camera references and
 per-camera image paths for retrieval. Applying the policy to an already-windowed
 history continues aging the retained camera metadata as new observations arrive.

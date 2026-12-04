@@ -60,6 +60,8 @@ def add_model_arguments(parser):
                          help="Recent tool observation groups retained by observation_window")
     context.add_argument("--context-image-token-allowance", type=_positive, default=1536,
                          help="Estimated tokens per retained image for observation_window (not billed usage)")
+    context.add_argument("--context-max-derived-images-per-snapshot", type=_positive, default=4,
+                         help="Maximum retained derived images per snapshot for observation_window")
     context.add_argument(
         "--context-max-input-tokens",
         type=_positive,
