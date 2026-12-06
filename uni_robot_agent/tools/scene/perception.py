@@ -157,8 +157,27 @@ def locate(episode, *, perception, method, snapshot_id, camera=None, prompt=None
     overlay.save(buffer, format="PNG")
     data = buffer.getvalue()
     ref = episode.artifacts.put_bytes(data, "image/png")
-    payload.update({"overlay": {"artifact_id": ref["artifact_id"]}, "image_cameras": ["locate_overlay"]})
+    source_calibration = snapshot_metadata(manifest, [camera], mirror=mirror)["camera_calibration"][camera]
+    overlay_calibration = {
+        **source_calibration,
+        "image_path": _artifact_path(mirror, ref),
+    }
+    payload.update({
+        "overlay": {"artifact_id": ref["artifact_id"]},
+        "camera_calibration": {"locate_overlay": overlay_calibration},
+        "derived_observation": True,
+        "source_camera": camera,
+        "image_cameras": ["locate_overlay"],
+    })
     return ToolOutput(extra=round_physical(payload), images=[ImageAttachment(data, name="locate_overlay")])
+
+
+def _artifact_path(mirror, reference):
+    """Return a readable path for a local artifact, including memory-only tests."""
+    try:
+        return str(mirror.store.local_path(reference["artifact_id"]))
+    except ValueError:
+        return mirror.store.relative_path(reference["artifact_id"])
 
 
 def _triangulate(episode, snapshot_id, observations, cameras):

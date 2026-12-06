@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- Bound derived observation images such as repeated localization overlays in
+  `observation_window`, while retaining their numerical results and artifacts.
+  Configure the per-snapshot limit with
+  `--context-max-derived-images-per-snapshot`.
+
 - Add the Clean tool profile to Piper-X, with calibrated RGB and pure RGB
   environment startup options.
 
