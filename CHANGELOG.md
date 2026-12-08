@@ -23,6 +23,9 @@
 - Drain fresh Piper-X CAN feedback bursts during reads. Continuously backlogged
   or stale feedback still blocks motion under the existing receive limits.
 
+- Shorten the Python thread switch interval in the execution-enabled Piper-X
+  arm service so CAN feedback readers can run during trajectory planning.
+
 - Apply the continuously bounded FK clock to Piper-X Cartesian moves at the
   flange and registered grasp site. Check each timed prefix against the
   remaining operation budget and retain its timing bounds in the Body receipt.

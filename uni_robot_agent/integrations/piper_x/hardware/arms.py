@@ -5,6 +5,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
 from dataclasses import replace
 import math
+import sys
 import threading
 import time
 import uuid
@@ -60,6 +61,11 @@ class ArmBody:
         if execute:
             self.installation.require_motion()
         try:
+            # Preflight planning and the SocketCAN readers share this interpreter.
+            # A short GIL timeslice lets the readers drain both buses during IK.
+            if execute and (previous_interval := sys.getswitchinterval()) > 0.0001:
+                sys.setswitchinterval(0.0001)
+                self._cleanup.callback(sys.setswitchinterval, previous_interval)
             resources = [verify_can(self.installation.host.arms[a.binding]) for a in self.robot.arms.values()]
             locks = ResourceLocks(resources, self.installation.host.lock_dir)
             self._cleanup.callback(locks.close)
