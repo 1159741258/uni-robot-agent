@@ -92,8 +92,18 @@ def locate(episode, *, perception, method, snapshot_id, camera=None, prompt=None
         if correspondences is not None:
             if observations is not None or not isinstance(correspondences, list) or not 1 <= len(correspondences) <= 64:
                 raise RequestRejected("Provide 1-64 correspondences without observations")
-            results = [_triangulate(episode, snapshot_id, item, cameras) for item in correspondences]
-            payload = {"snapshot_id": snapshot_id, "method": method, "points": [r.extra for r in results]}
+            results = [_triangulate(episode, snapshot_id, item, cameras, image_prefix=f"{position}_")
+                       for position, item in enumerate(correspondences, 1)]
+            payload = {
+                "snapshot_id": snapshot_id, "method": method,
+                # Calibration is aggregated once; points keep every other field.
+                "points": [{key: value for key, value in result.extra.items() if key != "camera_calibration"}
+                           for result in results],
+                "camera_calibration": {name: calibration for result in results
+                                       for name, calibration in result.extra["camera_calibration"].items()},
+                "derived_observation": True,
+                "image_cameras": [image.name for result in results for image in result.images],
+            }
             if fit_table:
                 from .geometry import fit_plane
                 if any(not r.extra["geometry"]["valid"] for r in results):
@@ -180,7 +190,7 @@ def _artifact_path(mirror, reference):
         return mirror.store.relative_path(reference["artifact_id"])
 
 
-def _triangulate(episode, snapshot_id, observations, cameras):
+def _triangulate(episode, snapshot_id, observations, cameras, *, image_prefix=""):
     if not isinstance(observations, list) or not 2 <= len(observations) <= min(3, len(cameras)):
         raise RequestRejected("triangulate requires 2-3 distinct camera observations")
     names = [item["camera"] for item in observations]
@@ -189,11 +199,13 @@ def _triangulate(episode, snapshot_id, observations, cameras):
     if any(not cameras[name].has_calibration for name in names):
         raise RequestRejected("triangulate requires cameras with calibration enabled")
     manifest = episode.env.snapshot(snapshot_id)
-    frames = [_frame_and_image(episode.env, manifest, name, mirror=episode.artifact_mirror, load_depth=False)[0]
+    mirror = episode.artifact_mirror
+    frames = [_frame_and_image(episode.env, manifest, name, mirror=mirror, load_depth=False)[0]
               for name in names]
     pixels = [item["pixel"] for item in observations]
     geometry = triangulate(frames, pixels)
-    images, overlays = [], {}
+    source_calibration = snapshot_metadata(manifest, names, mirror=mirror)["camera_calibration"]
+    images, overlays, image_calibration = [], {}, {}
     for name, frame, (row, col) in zip(names, frames, pixels):
         overlay = Image.fromarray(frame.rgb)
         draw = ImageDraw.Draw(overlay)
@@ -201,11 +213,18 @@ def _triangulate(episode, snapshot_id, observations, cameras):
         buffer = BytesIO()
         overlay.save(buffer, format="PNG")
         data = buffer.getvalue()
-        overlays[name] = {"artifact_id": episode.artifacts.put_bytes(data, "image/png")["artifact_id"]}
-        images.append(ImageAttachment(data, name=f"triangulate_{name}"))
+        ref = episode.artifacts.put_bytes(data, "image/png")
+        overlays[name] = {"artifact_id": ref["artifact_id"]}
+        image_name = f"triangulate_{image_prefix}{name}"
+        images.append(ImageAttachment(data, name=image_name))
+        image_calibration[image_name] = {
+            **source_calibration[name],
+            "image_path": _artifact_path(mirror, ref),
+        }
     return ToolOutput(extra=round_physical({
         "method": "triangulate", "snapshot_id": snapshot_id, "state_version": manifest["state_version"],
         "coordinate_order": "row_col", "observations": observations, "geometry": geometry,
-        "overlays": overlays, "image_cameras": [image.name for image in images],
+        "overlays": overlays, "camera_calibration": image_calibration, "derived_observation": True,
+        "image_cameras": [image.name for image in images],
         "message": "Inspect both markers: geometric consistency does not verify that they depict the same physical point.",
     }), images=images)

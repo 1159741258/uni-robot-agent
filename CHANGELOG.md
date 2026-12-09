@@ -7,6 +7,10 @@
   Configure the per-snapshot limit with
   `--context-max-derived-images-per-snapshot`.
 
+- Recognize `locate` triangulation overlays, including batch correspondences,
+  as derived observations so the same per-snapshot bound applies, with each
+  overlay carrying its source calibration and artifact path.
+
 - Add the Clean tool profile to Piper-X, with calibrated RGB and pure RGB
   environment startup options.
 
