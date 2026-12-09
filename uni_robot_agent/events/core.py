@@ -8,7 +8,7 @@ from __future__ import annotations
 import threading
 import time
 from collections.abc import Callable
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Any, Literal
 
 if TYPE_CHECKING:
@@ -191,12 +191,21 @@ class EventBus:
             # Gateway and SDK streams use different threads; assign sequence numbers centrally.
             event.event_seq = self._next_seq
             self._next_seq += 1
-            self._history.append(event)
+            # History records what happened; image bytes stay with live handlers and
+            # durable session artifacts so long runs do not pin every tool screenshot.
+            self._history.append(
+                replace(event, images=())
+                if isinstance(event, ToolResult) and event.images
+                else event
+            )
             handlers = list(self._handlers)
         for h in handlers:
             h(event)
 
     def replay(self) -> list[Event]:
-        """Return event history so late subscribers can catch up."""
+        """Return event history so late subscribers can catch up.
+
+        Tool-result image payloads are not retained; session artifacts hold them.
+        """
         with self._lock:
             return list(self._history)

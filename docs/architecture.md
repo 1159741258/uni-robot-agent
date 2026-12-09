@@ -236,7 +236,10 @@ Each `ToolExecutionPolicy` selects a return mode (`immediate` or `background`)
 and placement (`exclusive` or `parallel`). Exclusive jobs enter a FIFO resource
 queue in submission order. A background reply may acknowledge enqueueing,
 rather than completed motion. Use `wait_for_tool`, `wait_for_tools` or
-`get_tool_result` to inspect completion. Cancelling queued work does not
+`get_tool_result` to inspect completion. Image attachments travel with the first
+completed read only; later reads and event replay keep the receipt but omit the
+payload, while `trajectory.jsonl` retains the session artifact reference.
+Cancelling queued work does not
 interrupt a running physical action; `cancel_tool` and `flush_queue` return a
 receipt for each cancelled job.
 

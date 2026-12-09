@@ -52,8 +52,16 @@ class JobTools(ToolProvider):
 
     provider_id = "jobs"
 
-    def __init__(self, registry: JobRegistry, scheduler: ResourceScheduler, *, on_result_read=None) -> None:
+    def __init__(
+        self,
+        registry: JobRegistry,
+        scheduler: ResourceScheduler,
+        *,
+        on_result_read=None,
+        on_result_delivered=None,
+    ) -> None:
         self._on_result_read = on_result_read
+        self._on_result_delivered = on_result_delivered
         self._registry = registry
         self._scheduler = scheduler
         tools = bind_tools(
@@ -238,6 +246,8 @@ class JobTools(ToolProvider):
             )
         if self._on_result_read is not None:
             self._on_result_read(job)
+        if self._on_result_delivered is not None:
+            self._on_result_delivered(job)
         return self._completed(output)
 
     def _missing_job(self, job_id: str | None) -> ExecutionResult:

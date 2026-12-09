@@ -64,7 +64,12 @@ class ParallelToolExecutor(ToolExecutor):
             max_parallel=max_parallel,
             on_change=self._emit_queue_snapshot,
         )
-        self._controls = JobTools(self._registry, self._scheduler, on_result_read=self._result_read)
+        self._controls = JobTools(
+            self._registry,
+            self._scheduler,
+            on_result_read=self._result_read,
+            on_result_delivered=self._release_result_images,
+        )
         available_controls = set(self._controls.get_tool_names())
         if control_tool_names is None:
             control_tool_names = available_controls if tool_return_mode == "background" else ()
@@ -108,6 +113,15 @@ class ParallelToolExecutor(ToolExecutor):
 
     def _result_read(self, job: Any) -> None:
         """A job's result was read, or the job was cancelled."""
+
+    def _release_result_images(self, job: Any) -> None:
+        """Drop image payloads after a completed result reached the caller once.
+
+        The returned ToolOutput keeps its images; the job record keeps the receipt.
+        """
+        output = job.result
+        if isinstance(output, ToolOutput) and output.images:
+            job.result = replace(output, images=[])
 
     def job_result(self, job_id: str, timeout: float | None = 0) -> ExecutionResult:
         job = self._registry.wait(job_id, timeout)

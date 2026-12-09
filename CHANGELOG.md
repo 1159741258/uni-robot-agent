@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- Release tool-result image payloads from the event history and from completed
+  background jobs after their first delivery. Live subscribers and the session
+  artifact store still receive every image; later reads and event replay expose
+  the same receipt without the binary payload.
+
 - Bound derived observation images such as repeated localization overlays in
   `observation_window`, while retaining their numerical results and artifacts.
   Configure the per-snapshot limit with
